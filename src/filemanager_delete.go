@@ -37,11 +37,17 @@
 // deleteParallel Einträge vergrößern). Ein Verzeichnis wird weiter erst
 // gelöscht, wenn sein ganzer Inhalt fertig ist.
 //
+// Server mit GNU coreutils (Build 92, filemanager_delete_bulk.go): Nach
+// denselben Prüfungen der obersten Einträge wie bisher löscht EIN Befehl
+// "xargs -0 rm -rf --one-file-system --" alle auf einmal (bulkDelete), seit
+// dem Audit Build 92 mit festem Arbeitsverzeichnis und relativen Namen.
+// Was danach noch existiert, löscht der Weg oben mit allen Prüfungen.
+//
 // Die Funktion kennt keine Oberfläche: Sie meldet Fortschritt und das
 // Ergebnis als deleteEvent.
 //
 // @author Kurt Ingwer
-// @date   2026-11-15 15:03
+// @date   2026-11-30 13:55
 package main
 
 import (
@@ -71,6 +77,9 @@ type deleteRequest struct {
 	dir string
 	// Zu löschende Einträge (Namen in dir)
 	names []string
+	// Protokoll (Weg des Löschens, Fehler des rm-Befehls; nil = nichts
+	// protokollieren)
+	logf func(format string, args ...interface{})
 }
 
 // deleteProgress ist der Stand eines Löschvorgangs.
@@ -79,6 +88,8 @@ type deleteProgress struct {
 	current string
 	// Bisher gelöschte Einträge (Dateien, Symlinks, Verzeichnisse)
 	done int
+	// rm läuft auf dem Server (bulkDelete): keine Zahlen, nur der Zustand
+	serverBusy bool
 }
 
 // deleteResult ist das Ergebnis eines Löschvorgangs.
@@ -91,6 +102,9 @@ type deleteResult struct {
 	failures []copyFailure
 	// Vom Nutzer abgebrochen
 	cancelled bool
+	// Davon per rm auf dem Server gelöschte oberste Einträge (bulkDelete;
+	// ihr Inhalt ist in deleted nicht mitgezählt)
+	bulk int
 }
 
 // deleteEvent ist eine Meldung des Löschvorgangs an die Oberfläche. Genau
@@ -148,13 +162,19 @@ type deleteEntry struct {
 }
 
 // runDelete führt einen Löschauftrag aus und meldet am Ende genau ein
-// deleteEvent mit result. Abbruch über ctx. Erst liest prefetchDelete den
-// ganzen Baum gleichzeitig vor, dann löscht remove der Reihe nach.
+// deleteEvent mit result. Abbruch über ctx. Auf Servern mit GNU coreutils
+// löscht zuerst bulkDelete die geprüften obersten Einträge mit einem
+// rm-Befehl; für alles, was danach noch existiert (und auf allen anderen
+// Dateisystemen), liest prefetchDelete den Baum gleichzeitig vor, dann
+// löscht remove der Reihe nach. Meldet bulkDelete einen Austausch des
+// Fensterverzeichnisses nach rm (bulkRaced), gilt für diese Einträge
+// errDeleteRace (Audit Build 92).
 //
 // @param ctx - Abbruch-Kontext
 // @param req - Auftrag
 // @param events - Kanal für Fortschritt und Ergebnis
-// @date   2026-11-13 09:08
+// @author Kurt Ingwer
+// @date   2026-11-30 13:55
 func runDelete(ctx context.Context, req deleteRequest, events chan<- deleteEvent) {
 	run := &deleteRun{ctx: ctx, req: req, events: events}
 	if real, err := req.fs.RealPath(req.dir); err == nil && path.IsAbs(real) {
@@ -162,18 +182,37 @@ func runDelete(ctx context.Context, req deleteRequest, events chan<- deleteEvent
 	}
 	run.dirType, run.dirLink, run.dirKnown = run.panelDirState()
 	tops := make([]*deleteEntry, len(req.names))
-	var pending []*deleteEntry
 	for i, name := range req.names {
 		if safeCopyName(name) {
 			p := path.Join(req.dir, name)
 			tops[i] = &deleteEntry{name: name, path: p, top: p}
-			pending = append(pending, tops[i])
+		}
+	}
+	// Server mit GNU coreutils: ein rm-Befehl für alle geprüften obersten
+	// Einträge; bulkDeleted = danach per Lstat nicht mehr vorhanden,
+	// bulkRaced = Fensterverzeichnis nach rm verändert (Audit Build 92)
+	handled := run.bulkDelete(tops)
+	var pending []*deleteEntry
+	for i, e := range tops {
+		if e != nil && handled[i] == bulkPending {
+			pending = append(pending, e)
 		}
 	}
 	run.prefetchDelete(pending)
 	for i, name := range req.names {
+		switch handled[i] {
+		case bulkDeleted:
+			// Schon per rm gelöscht (auch nach einem späteren Abbruch fertig)
+			run.result.deletedNames = append(run.result.deletedNames, name)
+			continue
+		case bulkRaced:
+			// Fensterverzeichnis ausgetauscht: nie als gelöscht melden und
+			// nie über den neuen Pfad weiterlöschen
+			run.fail(tops[i].path, errDeleteRace)
+			continue
+		}
 		if run.stopped() {
-			break
+			continue
 		}
 		if tops[i] == nil {
 			// Nicht path.Join: das würde ".." auflösen

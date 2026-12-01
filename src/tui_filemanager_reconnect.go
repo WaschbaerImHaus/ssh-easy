@@ -16,13 +16,19 @@
 //     known_hosts ist Pflicht, Auto-Auth über Agent und Schlüssel). Klappt
 //     die Anmeldung nicht, fragt ein Dialog nach dem Passwort; es wird nur
 //     für diesen einen Versuch benutzt und nirgends gespeichert.
-//   - Ein für die alte Verbindung abgeschalteter find-Schnellweg bleibt auch
-//     für die neue aus (inheritFastScanOff, filemanager_fastscan.go).
+//   - find-Schnellweg (inheritFastScanOff, filemanager_fastscan.go; seit
+//     Build 92): Die neue Verbindung übernimmt den Zähler der Fehlversuche
+//     des Fensters. Nach EINEM Fehlversuch (find hing bzw. Leerlauf- oder
+//     Zeitlimit, während die Verbindung antwortete) darf die neue Verbindung
+//     find genau einmal neu versuchen; ein Netzabriss zählt nicht. Ab zwei
+//     Fehlversuchen bleibt der Schnellweg bis zum Schließen des
+//     Datei-Managers aus. Verbindungen ohne Zähler: wie bis Build 91 (aus
+//     bleibt aus).
 //   - Host-Key geändert oder Netzwerkfehler: nur eine Meldung; das nächste
 //     Strg+R versucht es erneut.
 //
 // @author Kurt Ingwer
-// @date   2026-11-16 11:37
+// @date   2026-11-16 19:09
 package main
 
 import (
@@ -45,7 +51,7 @@ import (
 // @param marks - Namen, die danach wieder markiert werden
 // @param password - Passwort für das Neu-Verbinden ("" = Auto-Auth)
 // @return tea.Cmd - Kommando, das fmDirLoadedMsg liefert
-// @date   2026-11-16 11:37
+// @date   2026-11-16 19:09
 func (m AppModel) fmReadPanelCmd(side int, dir, focus string, fallback int, marks map[string]bool, password string) tea.Cmd {
 	panel := m.fm.panels[side]
 	fsys, conn, connect, session := panel.fs, panel.conn, m.fmConnect, m.fm.session
@@ -61,8 +67,9 @@ func (m AppModel) fmReadPanelCmd(side int, dir, focus string, fallback int, mark
 				msg.reconnectErr = err
 				return false
 			}
-			// Abgeschalteten find-Schnellweg mitnehmen (sonst hinge das
-			// nächste F5/F6 wieder bis zur Leerlaufgrenze)
+			// Zähler der find-Fehlversuche mitnehmen: nach einem Fehlversuch
+			// ein neuer Versuch, ab zwei bleibt der Schnellweg aus (sonst
+			// hinge jedes F5/F6 wieder bis zur Leerlaufgrenze)
 			inheritFastScanOff(fsys, newFS)
 			msg.newFS, fsys = newFS, newFS
 			return true

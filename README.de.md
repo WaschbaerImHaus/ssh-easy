@@ -216,6 +216,20 @@ Sitzung ausgelassen. Gemessen bei etwa 30 ms Latenz: 30.000 leere Verzeichnisse 
 `find` 0,34 s, mit dem parallelen SFTP-Rückfall 119 s; vor Build 90 wurde derselbe Baum
 streng Verzeichnis für Verzeichnis gelesen, was noch weit länger dauerte.
 
+Beim Kopieren zeigt das Fortschrittsfenster die Datei, die **gerade übertragen wird** (die zuletzt
+begonnene, noch laufende; höchstens alle 100 ms aktualisiert); bis Build 91 stand dort die letzte Datei
+der Liste. Neue Verzeichnisse auf einem Server werden mit einem einzigen Befehl angelegt, wenn ein
+Kopiervorgang 8 oder mehr davon erzeugt (GNU- oder uutils-`mkdir`, Rechte 0700), mit Rückfall je
+Verzeichnis. Scheitert `find` nach einem Verbindungsabriss, bekommt es nach dem Neuverbinden einen
+neuen Versuch; nach 2 Fehlversuchen (oder 3 Netzabrissen) bleibt es bis zum Schließen des
+Datei-Managers aus.
+
+**Dateinamen auf dem Bildschirm:** Zeichen, deren Breite sich je nach Terminal unterscheidet (Emoji mit
+Hautfarbe oder Verbindern, Flaggen, Variationsselektoren, manche indischen Vokalzeichen), erscheinen in
+Fenstern, Dialogen und Log als `?`, damit sich der Bildschirm nicht mehr verschiebt. Die echten Namen
+bleiben beim Kopieren, Verschieben und Löschen unverändert. Umlaute, Akzente, CJK und Rahmenzeichen
+bleiben wie sie sind.
+
 **Verschieben (`F6`)** läuft wie das Kopieren; jede Datei wird in der Quelle erst gelöscht,
 wenn ihre Kopie vollständig angekommen ist. Was fehlschlägt oder übersprungen wird, bleibt
 in der Quelle und bleibt markiert. Ein Ziel, das die Quelle selbst ist (z. B. zwei
@@ -237,6 +251,17 @@ bricht ab.
 `Esc` stoppt ein laufendes Löschen. Der Inhalt der Verzeichnisse wird vorab parallel gelesen;
 Prüfen und Löschen laufen weiter ein Eintrag nach dem anderen, und beim Betreten jedes
 Verzeichnisses wird die ganze Verzeichniskette erneut geprüft.
+
+*Schnelles Löschen auf Linux-Servern (Build 92):* Läuft auf dem Server Linux mit GNU `rm`, löscht
+EIN Befehl `rm -rf --one-file-system` über dieselbe Verbindung, statt je Eintrag eine SFTP-Anfrage
+zu stellen – 50.000 Dateien dauern etwa 0,1 s statt Minuten. Das gilt erst nach einer einmaligen
+Prüfung je Verbindung, dass `Esc` `rm` auf diesem Server wirklich beenden kann (Server mit
+`ForceCommand`, `command=` in `authorized_keys` oder OpenSSH vor 7.9 behalten den alten Weg), und
+nach einem Probelauf mit einer kleinen Prüfdatei, der beweist, dass Befehl und SFTP dieselben
+Dateien sehen. Die markierten obersten Einträge werden wie bisher geprüft; das Fenster zeigt
+*Löscht auf dem Server …* und endet mit *Auf dem Server gelöscht* (ohne Zahl). Was `rm` nicht
+entfernen konnte (keine Rechte, eingehängtes Dateisystem), löscht der bisherige Weg mit den
+bisherigen Fehlermeldungen. Ohne GNU `rm` (z. B. BusyBox) ändert sich nichts.
 
 **Verbindungsabriss:** Reißt die Verbindung eines Fensters ab (auch wenn nur die SFTP-Sitzung
 stirbt), verbindet das Fenster beim nächsten Einlesen einmal neu – `Enter` in ein Verzeichnis,

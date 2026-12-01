@@ -29,7 +29,7 @@
 // gleichzeitig und gibt sie in der richtigen Reihenfolge weiter.
 //
 // @author Kurt Ingwer
-// @date   2026-10-24 21:49
+// @date   2026-11-30 12:47
 
 package main
 
@@ -626,7 +626,7 @@ func (j *dirJob) succeeded() bool {
 // @param node - Verzeichnis
 // @param dstPath - Zielpfad
 // @return *dirJob - Auftrag
-// @date   2026-10-24 20:29
+// @date   2026-11-30 12:47
 func (r *copyRun) startDirJob(node copyNode, dstPath string) *dirJob {
 	job := &dirJob{done: make(chan struct{})}
 	parent := r.parentDirJob(node)
@@ -662,6 +662,8 @@ func (r *copyRun) startDirJob(node copyNode, dstPath string) *dirJob {
 		}
 		r.dirSlots <- struct{}{}
 		defer func() { <-r.dirSlots }()
+		// Anlegen läuft: so lange zeigt der Dialog dieses Verzeichnis
+		defer r.endActive(r.beginActive(path.Join(r.req.srcDir, node.rel)))
 		if err := r.req.dst.Mkdir(dstPath); err != nil {
 			r.fail(node, dstPath, err)
 			return
@@ -709,7 +711,7 @@ func (r *copyRun) startWorkers() (chan<- copyJob, func()) {
 // Ziel gelöscht.
 //
 // @param job - Auftrag
-// @date   2026-10-24 20:29
+// @date   2026-11-30 12:47
 func (r *copyRun) transfer(job copyJob) {
 	if !job.parent.wait() {
 		// Elternverzeichnis nicht angelegt (Fehler schon gemeldet oder
@@ -725,6 +727,9 @@ func (r *copyRun) transfer(job copyJob) {
 		r.setCancelled()
 		return
 	}
+	// Ab hier wird die Datei wirklich übertragen (und beim Verschieben die
+	// Quelle gelöscht): nur so lange darf der Dialog ihren Namen zeigen
+	defer r.endActive(r.beginActive(job.srcPath))
 	if err := r.copyData(job.srcPath, job.dstPath, job.node.info); err != nil {
 		if r.ctx.Err() != nil {
 			r.setCancelled()
@@ -738,7 +743,8 @@ func (r *copyRun) transfer(job copyJob) {
 	r.result.files++
 	r.result.bytes = satAdd(r.result.bytes, max(job.node.info.Size(), 0))
 	r.progress.doneFiles++
-	r.sendProgressLocked(true)
+	// Gedrosselt (höchstens alle 100 ms, Nachzügler per Zeitgeber; Build 92)
+	r.sendProgressLocked(false)
 	r.mu.Unlock()
 	r.removeMovedSource(job.node, job.srcPath)
 }

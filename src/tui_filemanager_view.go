@@ -15,8 +15,15 @@
 // Reguläre Ausdrücke nutzen Gos RE2 (lineare Laufzeit, kein Hängen durch
 // bösartige Muster).
 //
+// Aufbereiten der Zeilen (prepareViewLine, zellsichere Anzeige) läuft im
+// Lade-Befehl, nicht im Update: bei 16 MiB dauerte es bis zu 3 s, Esc
+// wirkte solange nicht. Esc bricht das Aufbereiten ab (fmViewer.stop).
+// Gesucht wird in den Rohzeilen (fmViewer.raw), angezeigt werden die
+// bereinigten (fmViewer.lines) - sonst fände "कि" nichts, weil die
+// Anzeige daraus "क?" macht.
+//
 // @author Kurt Ingwer
-// @date   2026-10-21 21:36
+// @date   2026-12-01 16:05
 package main
 
 import (
@@ -27,11 +34,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/mattn/go-runewidth"
 )
 
 // fmViewMaxBytes - höchstens so viel wird geladen (Variable für Tests).
@@ -69,11 +78,15 @@ type fmViewer struct {
 	truncated bool
 	// Dateigröße laut Server
 	size int64
-	// Aufbereitete Textzeilen und die breiteste Zeile (Zellen)
+	// Aufbereitete Textzeilen (Anzeige), dieselben Zeilen roh (Suche) und
+	// die breiteste Zeile (Zellen)
 	lines    []string
+	raw      []string
 	maxWidth int
-	// Läuft das Laden noch?
+	// Läuft das Laden noch? stop bricht das Aufbereiten im Lade-Befehl ab
+	// (Esc), wird mit ihm geteilt
 	loading bool
+	stop    *atomic.Bool
 	// Hex-Ansicht bzw. Zeilenumbruch
 	hex, wrap bool
 	// Textansicht: erste sichtbare Zeile und Umbruchstück darin
@@ -103,13 +116,16 @@ type fmViewer struct {
 	confirmExt   string
 }
 
-// fmViewLoadedMsg überbringt die geladene Datei.
+// fmViewLoadedMsg überbringt die geladene und schon aufbereitete Datei.
 type fmViewLoadedMsg struct {
 	session, seq int
 	data         []byte
 	size         int64
 	truncated    bool
 	err          error
+	// Aufbereitete Zeilen (Anzeige), Rohzeilen (Suche), breiteste Zeile
+	lines, raw []string
+	maxWidth   int
 }
 
 // fmOpenViewer öffnet den Betrachter für den Eintrag unter dem Cursor.
@@ -130,6 +146,7 @@ func (m AppModel) fmOpenViewer() (tea.Model, tea.Cmd) {
 	filePath := path.Join(panel.path, entry.name)
 	m.fm.viewSeq++
 	m.fm.viewing = true
+	stop := new(atomic.Bool)
 	m.fm.view = fmViewer{
 		title:       panel.location(filePath),
 		name:        sanitizeFileName(entry.name),
@@ -137,13 +154,19 @@ func (m AppModel) fmOpenViewer() (tea.Model, tea.Cmd) {
 		remotePath:  filePath,
 		fs:          panel.fs,
 		loading:     true,
+		stop:        stop,
 		wrap:        true,
 		matchLine:   -1,
 		matchOffset: -1,
 	}
 	fsys, session, seq := panel.fs, m.fm.session, m.fm.viewSeq
 	return m, func() tea.Msg {
-		return loadViewData(fsys, filePath, session, seq)
+		msg := loadViewData(fsys, filePath, session, seq)
+		if msg.err == nil {
+			// Aufbereiten hier (Goroutine des Befehls), nicht im Update
+			msg.raw, msg.lines, msg.maxWidth = splitViewLines(msg.data, stop)
+		}
+		return msg
 	}
 }
 
@@ -180,14 +203,16 @@ func loadViewData(fsys remoteFS, filePath string, session, seq int) fmViewLoaded
 	return msg
 }
 
-// handleFMViewLoaded übernimmt die geladene Datei.
+// handleFMViewLoaded übernimmt die geladene, schon aufbereitete Datei
+// (Zeilen und Breite kommen aus dem Lade-Befehl). Ergebnisse eines
+// geschlossenen oder älteren Betrachters werden verworfen.
 //
 // @param msg - Ergebnis
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - kein Folgekommando
-// @date   2026-10-21 21:24
+// @date   2026-12-01 16:05
 func (m AppModel) handleFMViewLoaded(msg fmViewLoadedMsg) (tea.Model, tea.Cmd) {
-	if msg.session != m.fm.session || msg.seq != m.fm.viewSeq || !m.fm.viewing {
+	if msg.session != m.fm.session || msg.seq != m.fm.viewSeq || !m.fm.viewing || !m.fm.view.loading {
 		return m, nil
 	}
 	if msg.err != nil {
@@ -202,19 +227,17 @@ func (m AppModel) handleFMViewLoaded(msg fmViewLoadedMsg) (tea.Model, tea.Cmd) {
 	v.size = msg.size
 	v.truncated = msg.truncated
 	v.hex = looksBinary(msg.data)
-	v.lines = splitViewLines(msg.data)
-	for _, line := range v.lines {
-		v.maxWidth = max(v.maxWidth, ansi.StringWidth(line))
-	}
+	v.lines, v.raw, v.maxWidth = msg.lines, msg.raw, msg.maxWidth
 	return m, nil
 }
 
-// handleFMViewerKeys verarbeitet Tasten im Betrachter.
+// handleFMViewerKeys verarbeitet Tasten im Betrachter. Beenden während des
+// Ladens bricht das Aufbereiten im Lade-Befehl ab.
 //
 // @param msg - Tastendruck
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folgekommando (Cursor-Blinken der Eingabezeile)
-// @date   2026-10-21 21:36
+// @date   2026-12-01 16:05
 func (m AppModel) handleFMViewerKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	v := &m.fm.view
 	// Rückfrage "wirklich lokal öffnen?": nur j/y öffnet (Enter nicht)
@@ -239,6 +262,9 @@ func (m AppModel) handleFMViewerKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	v.message = ""
 	switch msg.String() {
 	case "q", "esc", "f3", "f10":
+		if v.stop != nil {
+			v.stop.Store(true)
+		}
 		m.fm.viewing = false
 		m.fm.view = fmViewer{}
 		return m, nil
@@ -462,12 +488,13 @@ func (v *fmViewer) gotoPosition(value string, width int, tr func(textKey) string
 
 // search sucht den letzten Suchbegriff (ohne Groß-/Kleinschreibung) ab der
 // aktuellen Position bzw. hinter dem letzten Treffer (next) und zeigt den
-// Treffer oben an. In der Hex-Ansicht wird in den Rohdaten gesucht.
+// Treffer oben an. In der Hex-Ansicht wird in den Rohdaten gesucht, in der
+// Textansicht je Zeile erst roh, dann in der Anzeige (matchViewLine).
 //
 // @param width - Bildschirmbreite
 // @param next - hinter dem letzten Treffer weitersuchen
 // @param tr - Übersetzungsfunktion
-// @date   2026-10-21 21:36
+// @date   2026-12-01 16:05
 func (v *fmViewer) search(width int, next bool, tr func(textKey) string) {
 	var re *regexp.Regexp
 	if v.regex {
@@ -513,27 +540,99 @@ func (v *fmViewer) search(width int, next bool, tr func(textKey) string) {
 	}
 	lowerQuery := strings.ToLower(v.query)
 	for i := start; i < len(v.lines); i++ {
-		column := -1
-		if re != nil {
-			if loc := re.FindStringIndex(v.lines[i]); loc != nil {
-				column = loc[0]
-			}
-		} else {
-			column = strings.Index(strings.ToLower(v.lines[i]), lowerQuery)
-		}
-		if column < 0 {
+		visual := v.matchViewLine(i, re, lowerQuery)
+		if visual < 0 {
 			continue
 		}
 		v.matchLine = i
 		v.top, v.topSub = i, 0
 		if !v.wrap {
 			// Treffer waagerecht sichtbar machen
-			visual := ansi.StringWidth(v.lines[i][:min(column, len(v.lines[i]))])
 			v.left = max(0, min(visual-width/3, max(v.maxWidth-width, 0)))
 		}
 		return
 	}
 	v.message = notFound
+}
+
+// matchViewLine sucht in Zeile i und liefert die Anzeigespalte (Zellen in
+// der bereinigten Zeile) des Treffers. Erst in der Rohzeile: Die Anzeige
+// ersetzt Zeichen mit uneindeutiger Breite durch "?" ("कि" -> "क?",
+// Herz + U+FE0F -> "❤?", Hangul-Jamo werden Silben), dort fände die Suche den
+// eingegebenen Text nicht mehr. Die Spalte ergibt sich aus der Breite des
+// bereinigten Zeilenanfangs vor dem Treffer. Danach in der Anzeigezeile -
+// so finden Leerzeichen weiter auch Tabs, "?" weiter ersetzte Zeichen.
+// Hervorgehoben wird ohnehin die ganze Zeile (matchLine).
+//
+// @param i - Zeilennummer
+// @param re - regulärer Ausdruck oder nil (dann lowerQuery)
+// @param lowerQuery - Suchbegriff in Kleinbuchstaben
+// @return int - Anzeigespalte des Treffers; -1 = kein Treffer
+// @date   2026-12-01 16:05
+func (v *fmViewer) matchViewLine(i int, re *regexp.Regexp, lowerQuery string) int {
+	line := v.lines[i]
+	if i < len(v.raw) {
+		raw := v.raw[i]
+		if column := findInLine(raw, re, lowerQuery); column >= 0 {
+			_, visual := prepareViewLineWidth(raw[:column])
+			return visual
+		}
+		if raw == line {
+			// Anzeige unverändert (häufigster Fall): nicht zweimal suchen
+			return -1
+		}
+	}
+	if column := findInLine(line, re, lowerQuery); column >= 0 {
+		return ansi.StringWidth(line[:column])
+	}
+	return -1
+}
+
+// findInLine sucht ohne Groß-/Kleinschreibung (bzw. per regulärem
+// Ausdruck) und liefert die Byte-Position im ORIGINAL der Zeile.
+//
+// @param line - Zeile
+// @param re - regulärer Ausdruck oder nil
+// @param lowerQuery - Suchbegriff in Kleinbuchstaben
+// @return int - Byte-Position; -1 = kein Treffer
+// @date   2026-12-01 16:05
+func findInLine(line string, re *regexp.Regexp, lowerQuery string) int {
+	if re != nil {
+		if loc := re.FindStringIndex(line); loc != nil {
+			return loc[0]
+		}
+		return -1
+	}
+	index := strings.Index(strings.ToLower(line), lowerQuery)
+	if index < 0 {
+		return -1
+	}
+	return lowerToOriginalOffset(line, index)
+}
+
+// lowerToOriginalOffset rechnet eine Byte-Position in strings.ToLower(s)
+// auf s zurück. Kleinbuchstaben können anders lang sein (z. B. U+023A
+// 2 Bytes -> U+2C65 3 Bytes, ungültiges UTF-8 -> U+FFFD 3 Bytes).
+//
+// @param s - Original
+// @param lowerIndex - Position im Kleinbuchstaben-Text
+// @return int - Position in s (am Zeichenanfang)
+// @date   2026-12-01 16:05
+func lowerToOriginalOffset(s string, lowerIndex int) int {
+	lowered := 0
+	for i := 0; i < len(s); {
+		if lowered >= lowerIndex {
+			return i
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r < utf8.RuneSelf {
+			lowered++
+		} else {
+			lowered += utf8.RuneLen(unicode.ToLower(r))
+		}
+		i += size
+	}
+	return len(s)
 }
 
 // scroll bewegt die Ansicht um delta Bildschirmzeilen; am Ende bleibt die
@@ -785,22 +884,38 @@ func hexLine(chunk []byte, offset, perRow int) string {
 	return fmt.Sprintf("%08x  %s  %s", offset, hexPart.String(), asciiPart.String())
 }
 
-// splitViewLines zerlegt den Inhalt in aufbereitete Zeilen; ein
-// abschließender Zeilenumbruch erzeugt keine leere letzte Zeile.
+// fmViewStopCheck - so viele Zeilen bereitet splitViewLines zwischen zwei
+// Blicken auf stop auf
+const fmViewStopCheck = 256
+
+// splitViewLines zerlegt den Inhalt in Rohzeilen und aufbereitete Zeilen
+// und misst die breiteste. Ein abschließender Zeilenumbruch erzeugt keine
+// leere letzte Zeile. Läuft im Lade-Befehl (nicht im Update); ist stop
+// gesetzt (Betrachter geschlossen), endet es vorzeitig - das Ergebnis wird
+// dann ohnehin verworfen.
 //
 // @param data - Dateiinhalt
-// @return []string - Zeilen
-// @date   2026-10-21 21:24
-func splitViewLines(data []byte) []string {
+// @param stop - Abbruch (nil = nie)
+// @return []string - Rohzeilen (für die Suche)
+// @return []string - aufbereitete Zeilen (Anzeige)
+// @return int - breiteste aufbereitete Zeile in Zellen
+// @date   2026-12-01 16:05
+func splitViewLines(data []byte, stop *atomic.Bool) ([]string, []string, int) {
 	raw := strings.Split(string(data), "\n")
 	if len(raw) > 1 && raw[len(raw)-1] == "" {
 		raw = raw[:len(raw)-1]
 	}
 	lines := make([]string, len(raw))
+	maxWidth := 0
 	for i, line := range raw {
-		lines[i] = prepareViewLine(line)
+		if stop != nil && i%fmViewStopCheck == 0 && stop.Load() {
+			return nil, nil, 0
+		}
+		var width int
+		lines[i], width = prepareViewLineWidth(line)
+		maxWidth = max(maxWidth, width)
 	}
-	return lines
+	return raw, lines, maxWidth
 }
 
 // prepareViewLine macht eine Zeile anzeigbar: CR am Ende entfernen, Tabs zu
@@ -808,8 +923,20 @@ func splitViewLines(data []byte) []string {
 //
 // @param line - Rohzeile
 // @return string - sichere Zeile
-// @date   2026-10-21 21:24
+// @date   2026-12-01 16:05
 func prepareViewLine(line string) string {
+	text, _ := prepareViewLineWidth(line)
+	return text
+}
+
+// prepareViewLineWidth wie prepareViewLine, liefert zusätzlich die Breite
+// der sicheren Zeile in Zellen (= ansi.StringWidth).
+//
+// @param line - Rohzeile
+// @return string - sichere Zeile
+// @return int - Breite in Zellen
+// @date   2026-12-01 18:40
+func prepareViewLineWidth(line string) (string, int) {
 	line = strings.TrimSuffix(line, "\r")
 	if strings.Contains(line, "\t") {
 		var out strings.Builder
@@ -822,11 +949,13 @@ func prepareViewLine(line string) string {
 				continue
 			}
 			out.WriteRune(r)
-			column += max(runewidth.RuneWidth(r), 0)
+			// Terminalbreite (wcwidth) wie displaySafeText, nicht runewidth:
+			// runewidth zählt z. B. Thai-Tonzeichen als 1, das Terminal als 0
+			column += max(cachedTerminalWidth(r), 0)
 		}
 		line = out.String()
 	}
-	return sanitizeFileName(line)
+	return displaySafeTextWidth(line)
 }
 
 // segmentLine bricht eine Zeile nach Zellbreite um (breite Zeichen zählen
@@ -835,7 +964,7 @@ func prepareViewLine(line string) string {
 // @param line - aufbereitete Zeile
 // @param width - Breite (≤ 0 = nicht umbrechen)
 // @return []string - Stücke
-// @date   2026-10-21 21:24
+// @date   2026-12-01 18:40
 func segmentLine(line string, width int) []string {
 	if width <= 0 || ansi.StringWidth(line) <= width {
 		return []string{line}
@@ -844,7 +973,7 @@ func segmentLine(line string, width int) []string {
 	var current strings.Builder
 	used := 0
 	for _, r := range line {
-		w := runewidth.RuneWidth(r)
+		w := cachedTerminalWidth(r)
 		if used+w > width && used > 0 {
 			segments = append(segments, current.String())
 			current.Reset()

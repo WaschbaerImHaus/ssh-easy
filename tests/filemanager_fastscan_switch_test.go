@@ -19,7 +19,7 @@
 // filemanager_reconnect_test.go.
 //
 // @author Kurt Ingwer
-// @date   2026-11-16 12:22
+// @date   2026-11-16 22:48
 package main
 
 import (
@@ -367,7 +367,10 @@ type fastPlainFS struct{ *memFS }
 // neue Verbindung (Neu-Verbinden): alt aus -> neu aus; alt nicht aus -> neu
 // nicht aus (nie ohne Anlass abschalten). Randfälle ohne Absturz: alte oder
 // neue Verbindung nil, eine Seite ohne fastScanSwitch, beide ohne; ein
-// fremdes Dateisystem wird nie verändert. Auch mit dem echten sftpFS.
+// fremdes Dateisystem wird nie verändert. Quellen ohne Budget (die Fakes): aus
+// bleibt aus. Der echte sftpFS (Build 92): Er trägt ein Budget, der Schalter
+// wird nicht kopiert, erst erschöpfte Zähler schalten die neue Verbindung ab
+// (Näheres in filemanager_fastscan_budget_test.go).
 func TestInheritFastScanOff(t *testing.T) {
 	t.Run("alt aus, neu an", func(t *testing.T) {
 		oldFS, newFS := &fastSwitchNormal{fastFS: newFastFS()}, &fastSwitchNormal{fastFS: newFastFS()}
@@ -396,15 +399,59 @@ func TestInheritFastScanOff(t *testing.T) {
 		}
 	})
 	t.Run("echter sftpFS", func(t *testing.T) {
+		// Seit Build 92 trägt sftpFS ein Budget: Der Schalter wird NICHT mehr
+		// kopiert, es entscheidet der gemeinsame Zähler der Fehlversuche (und
+		// der Netzabrisse). "Aus bleibt aus" gilt nur noch für Quellen ohne Budget
+		// (die Fakes oben).
 		oldFS, newFS := &sftpFS{}, &sftpFS{}
 		inheritFastScanOff(oldFS, newFS)
 		if newFS.fastScanDisabled() {
 			t.Error("ohne Anlass abgeschaltet")
 		}
+		if newFS.scanFailureBudget() != oldFS.scanFailureBudget() {
+			t.Error("neue Verbindung hat nicht das Budget der alten")
+		}
+		// Alte Verbindung abgeschaltet, aber noch nichts gezählt: die neue darf es versuchen
 		oldFS.disableFastScanForSession()
 		inheritFastScanOff(oldFS, newFS)
-		if !newFS.fastScanDisabled() {
-			t.Error("sftpFS: Zustand nicht übernommen")
+		if newFS.fastScanDisabled() {
+			t.Error("sftpFS: Schalter der alten Verbindung kopiert (aus bleibt nicht mehr aus)")
+		}
+		// Ein Fehlversuch: die neue Verbindung darf find noch einmal versuchen
+		b := oldFS.scanFailureBudget()
+		b.countFailure()
+		fresh := &sftpFS{}
+		inheritFastScanOff(oldFS, fresh)
+		if fresh.fastScanDisabled() {
+			t.Error("nach einem Fehlversuch abgeschaltet")
+		}
+		// Zwei Fehlversuche: aus
+		b.countFailure()
+		third := &sftpFS{}
+		inheritFastScanOff(fresh, third)
+		if !third.fastScanDisabled() {
+			t.Error("nach zwei Fehlversuchen nicht abgeschaltet")
+		}
+		if third.scanFailureBudget() != b {
+			t.Error("dritte Verbindung hat nicht dasselbe Budget")
+		}
+		// Netzabrisse zählen getrennt: zwei davon erlauben noch, der dritte schaltet ab
+		other, otherNext := &sftpFS{}, &sftpFS{}
+		ob := other.scanFailureBudget()
+		ob.countLiveDrop()
+		ob.countLiveDrop()
+		inheritFastScanOff(other, otherNext)
+		if otherNext.fastScanDisabled() {
+			t.Error("nach zwei Netzabrissen abgeschaltet")
+		}
+		ob.countLiveDrop()
+		inheritFastScanOff(other, otherNext)
+		if !otherNext.fastScanDisabled() {
+			t.Error("nach drei Netzabrissen nicht abgeschaltet")
+		}
+		// Eine neue, frische Kette (anderes Fenster) ist unberührt
+		if f := (&sftpFS{}); f.scanFailureBudget().exhausted() {
+			t.Error("frisches Budget erschöpft")
 		}
 	})
 	t.Run("nil und ohne Schalter", func(t *testing.T) {

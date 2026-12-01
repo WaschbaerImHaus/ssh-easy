@@ -12,15 +12,36 @@
 //   - Kanal-Öffnen nie beantworten: neue Session-Kanäle werden weder
 //     angenommen noch abgelehnt (der SFTP-Kanal läuft weiter)
 //   - Keepalive "keepalive@ssh-easy": beantworten oder verschweigen
+//   - Lebendprüfung "keepalive@openssh.com" (Build 92): zählen, mit Ablehnung
+//     (Reply(false) = lebt) beantworten oder verschweigen
 //   - einfrieren: die Verbindung des Servers liest und schreibt nichts mehr
 //     (wie eine tote Leitung oder ein Server, der kein Close bestätigt - die
 //     Go-Bibliothek würde ein Close sonst von selbst bestätigen)
+//   - Massenbefehle (Build 92): Der Server erkennt die festen Befehle EXAKT
+//     (treeListCommand, bulkProbeCommand, bulkRemoveCommand, bulkMkdirCommand),
+//     nie über ein Präfix. Die Prüfung liefert eine wählbare Ausgabe (GNU,
+//     uutils, BusyBox, Cygwin) oder hängt; rm und mkdir laufen wirklich mit
+//     /bin/sh, aber nur für Pfade unterhalb des Testverzeichnisses (alles
+//     andere lehnt der Server ab, ein Fehler im Produktivcode kann so nie
+//     fremde Dateien löschen). Seit dem Audit (Build 92) liest er stdin im
+//     Format des festen Befehls (Basis, bei rm Prüfdateiname, dann NUL-
+//     getrennte "./name"; parseBulkInput) und setzt daraus absolute Pfade
+//     für die Prüfungen zusammen. Modi: hängt, Exit 1 ohne Ausführung, Exit 1
+//     nach Ausführung, stderr bei Exit 0. Der Server merkt Befehle, Pfade
+//     und Signale (KILL nach Esc), je Befehl getrennt.
+//   - KILL-Prüfung (Build 92): Der Server erkennt bulkKillProbeCommand exakt
+//     und spielt ihn nach sftpKillMode (killMode): endet auf KILL mit
+//     exit-signal "KILL" (Standard, wie ein normaler OpenSSH), ignoriert jedes
+//     Signal, endet sofort mit Exit 0, endet mit exit-signal "TERM", endet mit
+//     Exit 0 erst nach einem Signal (wie ForceCommand, das Signale ablehnt)
+//     oder mit Exit-Code nach dem Signal. Die Versionsprüfung lässt sich
+//     verzögern (probeDelay).
 //
-// @date   2026-11-16 12:22
+// Der Client prüft den Host-Key des Servers fest (ssh.FixedHostKey, nie
 // InsecureIgnoreHostKey). Zeitgrenzen sind großzügig gegen Flattern unter -race.
 //
 // @author Kurt Ingwer
-// @date   2026-11-16 12:05
+// @date   2026-12-01 19:52
 package main
 
 import (
@@ -61,6 +82,94 @@ const (
 	// des Clients wird normal bestätigt); execOpened/execClosed zählen mit
 	sftpExecNoReply
 )
+
+// sftpBulkMode wählt, wie der Testserver rm- und mkdir-Befehle (Massenbefehle,
+// Build 92) beantwortet.
+type sftpBulkMode int32
+
+const (
+	// sftpBulkReal führt den Befehl wirklich aus (Exit-Code des Befehls)
+	sftpBulkReal sftpBulkMode = iota
+	// sftpBulkHang liest die Pfade und meldet den Start, antwortet aber nie
+	sftpBulkHang
+	// sftpBulkFailBefore meldet Exit 1, ohne etwas auszuführen
+	sftpBulkFailBefore
+	// sftpBulkFailAfter führt den Befehl wirklich aus und meldet danach Exit 1
+	sftpBulkFailAfter
+	// sftpBulkStderr führt nichts aus, schreibt Text (mit Steuerzeichen) auf
+	// stderr und meldet Exit 0
+	sftpBulkStderr
+)
+
+// sftpKillMode wählt, wie der Testserver die KILL-Prüfung (bulkKillProbeCommand,
+// Build 92) beantwortet.
+type sftpKillMode int32
+
+const (
+	// sftpKillSignal beendet den Befehl auf KILL mit exit-signal "KILL"
+	// (Standard: ein Server, der Signale zustellt)
+	sftpKillSignal sftpKillMode = iota
+	// sftpKillIgnore ignoriert jedes Signal; der Befehl läuft, bis der Kanal zu ist
+	sftpKillIgnore
+	// sftpKillExitNow endet sofort mit Exit 0, ohne ein Signal abzuwarten
+	sftpKillExitNow
+	// sftpKillTerm endet auf das erste Signal mit exit-signal "TERM"
+	sftpKillTerm
+	// sftpKillExitOnSignal endet auf das erste Signal mit Exit 0 (Signal
+	// abgelehnt, der Befehl endet von selbst - wie bei ForceCommand)
+	sftpKillExitOnSignal
+	// sftpKillExitCode endet auf das erste Signal mit Exit-Code 137 (wie eine
+	// Shell, die KILL als Zahl meldet, statt als Signal)
+	sftpKillExitCode
+)
+
+// sftpExitSignalMsg ist die Nutzlast der SSH-Anfrage "exit-signal" (RFC 4254).
+type sftpExitSignalMsg struct {
+	Signal     string
+	CoreDumped bool
+	Errmsg     string
+	Lang       string
+}
+
+// sftpSignalRecord ist ein am Testserver angekommenes Signal samt Befehl des Kanals.
+type sftpSignalRecord struct {
+	command string
+	signal  string
+}
+
+// Ausgaben der Prüfung auf GNU coreutils (bulkProbeCommand), wie echte Server
+// sie liefern würden
+const (
+	sftpProbeGNU     = "Linux\nrm (GNU coreutils) 9.4\nmkdir (GNU coreutils) 9.4\n"
+	sftpProbeUutils  = "Linux\nrm (uutils coreutils) 0.10.0\nmkdir (uutils coreutils) 0.10.0\n"
+	sftpProbeMixed   = "Linux\nrm (GNU coreutils) 9.7\nmkdir (uutils coreutils) 0.10.0\n"
+	sftpProbeRmOnly  = "Linux\nrm (GNU coreutils) 9.4\n"
+	sftpProbeBusyBox = "Linux\n"
+	sftpProbeCygwin  = "CYGWIN_NT-10.0\nrm (GNU coreutils) 9.4\nmkdir (GNU coreutils) 9.4\n"
+)
+
+// sftpBulkRun ist ein vom Testserver gesehener rm- oder mkdir-Befehl.
+type sftpBulkRun struct {
+	// Befehlstext (genau bulkRemoveCommand oder bulkMkdirCommand)
+	command string
+	// Pfade aus stdin als absolute Pfade (Basis + "/" + Name, Reihenfolge wie
+	// gesendet; bei rm ist der letzte die Prüfdatei)
+	paths []string
+	// Rohe Teile des neuen stdin-Formats (Build 92, Audit): Basis (erste Zeile),
+	// Prüfdateiname (zweite Zeile, nur rm), relative Einträge ("./name"), und
+	// die ganze Eingabe
+	base      string
+	probeName string
+	rels      []string
+	input     []byte
+	// Der Server hat den Befehl abgelehnt (Pfad außerhalb des Testverzeichnisses)
+	refused bool
+	// Zustand des LETZTEN Pfades (bei rm: der Prüfdatei) beim Start des Befehls,
+	// per Lstat auf dem echten Dateisystem: vorhanden, Rechte, Größe
+	lastFound bool
+	lastMode  fs.FileMode
+	lastSize  int64
+}
 
 // gateConn ist die Serverseite einer Verbindung, die sich einfrieren lässt:
 // danach blockieren Lesen und Schreiben bis zum Schließen.
@@ -111,6 +220,11 @@ type sftpTestServer struct {
 	execMode        atomic.Int32
 	// keepalives zählt eingegangene Keepalives
 	keepalives atomic.Int32
+	// opensshKeepalives zählt keepalive@openssh.com (Lebendprüfung des
+	// find-Schnellwegs, Build 92); answerOpenSSH steuert, ob der Server
+	// antwortet (wie OpenSSH mit Ablehnung: Reply(false) heißt "lebt")
+	opensshKeepalives atomic.Int32
+	answerOpenSSH     atomic.Bool
 	// dripData wird im Modus sftpExecDrip in dripChunks Stücken im Abstand
 	// dripEvery geschickt (vor dem Start setzen, danach nur lesen)
 	dripData   []byte
@@ -129,6 +243,33 @@ type sftpTestServer struct {
 	execOpened, execClosed atomic.Int32
 	// unanswered hält die unbeantworteten Kanal-Anfragen (hangOpens)
 	unanswered []ssh.NewChannel
+	// Massenbefehle (Build 92): Ausgabe der Prüfung (string, Standard GNU),
+	// Prüfung hängen lassen, Modus für rm/mkdir
+	probeOut  atomic.Value
+	probeHang atomic.Bool
+	bulkMode  atomic.Int32
+	// bulkNormalRuns: so viele rm-/mkdir-Läufe laufen noch normal (wie
+	// sftpBulkReal), bevor bulkMode gilt (z. B. Vorab-Lauf normal, echter Lauf
+	// hängt)
+	bulkNormalRuns atomic.Int32
+	// probeCount zählt die Prüfungen (bulkProbeCommand)
+	probeCount atomic.Int32
+	// bulkRuns merkt rm/mkdir-Befehle mit ihren Pfaden; bulkStarted meldet
+	// jeden Start (Befehlstext, nach dem Lesen der Pfade)
+	bulkMu      sync.Mutex
+	bulkRuns    []sftpBulkRun
+	bulkStarted chan string
+	// signals merkt die Signale, die Clients an Kanäle senden (KILL), mit dem
+	// Befehl des Kanals
+	signals []sftpSignalRecord
+	// KILL-Prüfung (Build 92): Modus (sftpKillMode), Zähler der Prüfbefehle und
+	// künstliche Verzögerung der Versionsprüfung in Nanosekunden
+	killMode       atomic.Int32
+	killProbeCount atomic.Int32
+	// killProbeEnded zählt die KILL-Prüfungen, deren Kanal zu ist (Befehl beendet
+	// oder Client hat geschlossen)
+	killProbeEnded atomic.Int32
+	probeDelay     atomic.Int64
 }
 
 // startSFTPTestServer startet den Server auf 127.0.0.1:0. Alles wird per
@@ -159,8 +300,10 @@ func startSFTPTestServer(t *testing.T) *sftpTestServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &sftpTestServer{addr: ln.Addr().String(), hostKey: signer.PublicKey(), root: root, ln: ln, execSeen: make(chan string, 16)}
+	srv := &sftpTestServer{addr: ln.Addr().String(), hostKey: signer.PublicKey(), root: root, ln: ln, execSeen: make(chan string, 16), bulkStarted: make(chan string, 64)}
+	srv.probeOut.Store(sftpProbeGNU)
 	srv.answerKeepalive.Store(true)
+	srv.answerOpenSSH.Store(true)
 	t.Cleanup(func() {
 		_ = ln.Close()
 		srv.mu.Lock()
@@ -213,6 +356,15 @@ func (s *sftpTestServer) serve(gc *gateConn, cfg *ssh.ServerConfig) {
 	defer conn.Close()
 	go func() {
 		for req := range reqs {
+			if req.Type == "keepalive@openssh.com" {
+				s.opensshKeepalives.Add(1)
+				if s.answerOpenSSH.Load() {
+					// Wie OpenSSH: unbekannte globale Anfrage ablehnen - jede
+					// Antwort zeigt, dass die Verbindung lebt
+					_ = req.Reply(false, nil)
+				}
+				continue
+			}
 			if req.Type == "keepalive@ssh-easy" {
 				s.keepalives.Add(1)
 				if s.answerKeepalive.Load() {
@@ -248,8 +400,14 @@ func (s *sftpTestServer) serve(gc *gateConn, cfg *ssh.ServerConfig) {
 // session beantwortet Subsystem- und exec-Anfragen eines Kanals.
 func (s *sftpTestServer) session(gc *gateConn, ch ssh.Channel, reqs <-chan *ssh.Request) {
 	noReply := false
+	// Befehl dieses Kanals (für die Liste der Signale), Signale an den
+	// laufenden Befehl und "Kanal ist zu"
+	command := ""
+	sig := make(chan string, 8)
+	gone := make(chan struct{})
 	// Der Anfragenkanal schließt, sobald der Kanal zu ist (Close des Clients)
 	defer func() {
+		close(gone)
 		if noReply {
 			s.execClosed.Add(1)
 		}
@@ -279,6 +437,7 @@ func (s *sftpTestServer) session(gc *gateConn, ch ssh.Channel, reqs <-chan *ssh.
 				_ = req.Reply(false, nil)
 				continue
 			}
+			command = p.Command
 			if sftpExecMode(s.execMode.Load()) == sftpExecNoReply {
 				// Angenommen, aber nie beantwortet
 				noReply = true
@@ -290,15 +449,29 @@ func (s *sftpTestServer) session(gc *gateConn, ch ssh.Channel, reqs <-chan *ssh.
 			case s.execSeen <- p.Command:
 			default:
 			}
-			go s.runExec(gc, ch, p.Command)
+			go s.runExec(gc, ch, p.Command, sig, gone)
+		case "signal":
+			// Esc im Datei-Manager schickt KILL an den Befehl (Build 92)
+			var p struct{ Signal string }
+			if err := ssh.Unmarshal(req.Payload, &p); err == nil {
+				s.bulkMu.Lock()
+				s.signals = append(s.signals, sftpSignalRecord{command: command, signal: p.Signal})
+				s.bulkMu.Unlock()
+				select {
+				case sig <- p.Signal:
+				default:
+				}
+			}
 		default:
 			_ = req.Reply(false, nil)
 		}
 	}
 }
 
-// runExec beantwortet einen exec-Befehl nach dem gewählten Modus.
-func (s *sftpTestServer) runExec(gc *gateConn, ch ssh.Channel, command string) {
+// runExec beantwortet einen exec-Befehl nach dem gewählten Modus. sig liefert
+// die Signale, die der Client an den Kanal sendet; gone wird geschlossen, wenn
+// der Kanal zu ist.
+func (s *sftpTestServer) runExec(gc *gateConn, ch ssh.Channel, command string, sig <-chan string, gone <-chan struct{}) {
 	status := func(code uint32) {
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{code}))
 		_ = ch.Close()
@@ -319,23 +492,256 @@ func (s *sftpTestServer) runExec(gc *gateConn, ch ssh.Channel, command string) {
 		}
 		status(0)
 	default:
-		// Nur den festen find-Befehl von ssh-easy ausführen (treeListCommand),
-		// nie einen anderen Text
-		if !strings.HasPrefix(command, "sh -c 'LC_ALL=C exec xargs -0 ") {
+		// Nur die festen Befehle von ssh-easy erkennen, und zwar EXAKT (nie über
+		// ein Präfix): find (treeListCommand), Prüfung, rm und mkdir
+		switch {
+		case isTreeListCommand(command):
+			cmd := exec.Command("/bin/sh", "-c", command)
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = ch, ch, ch.Stderr()
+			code := uint32(0)
+			if err := cmd.Run(); err != nil {
+				code = 1
+				if ee, ok := err.(*exec.ExitError); ok {
+					code = uint32(ee.ExitCode())
+				}
+			}
+			status(code)
+		case command == bulkProbeCommand:
+			s.runProbe(ch, status, gone)
+		case command == bulkKillProbeCommand:
+			s.runKillProbe(ch, status, sig, gone)
+		case command == bulkRemoveCommand || command == bulkMkdirCommand:
+			s.runBulkCommand(ch, command, status)
+		default:
 			status(127)
+		}
+	}
+}
+
+// isTreeListCommand erkennt den festen find-Befehl exakt: Er ist
+// treeListCommand(tiefe) für irgendeine Tiefe (die Anwendung nutzt höchstens
+// copyMaxDepth).
+func isTreeListCommand(command string) bool {
+	for depth := 0; depth <= 4096; depth++ {
+		if command == treeListCommand(depth) {
+			return true
+		}
+	}
+	return false
+}
+
+// runProbe beantwortet die Prüfung auf GNU coreutils (bulkProbeCommand) mit
+// der gewählten Ausgabe oder gar nicht (probeHang).
+func (s *sftpTestServer) runProbe(ch ssh.Channel, status func(uint32), gone <-chan struct{}) {
+	s.probeCount.Add(1)
+	if s.probeHang.Load() {
+		// Weder Ausgabe noch Ende: der Kanal bleibt offen
+		return
+	}
+	if delay := time.Duration(s.probeDelay.Load()); delay > 0 {
+		// Verzögerte Antwort (ohne feste Wartezeit im Test: endet mit dem Kanal)
+		select {
+		case <-time.After(delay):
+		case <-gone:
 			return
 		}
-		cmd := exec.Command("/bin/sh", "-c", command)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = ch, ch, ch.Stderr()
-		code := uint32(0)
-		if err := cmd.Run(); err != nil {
-			code = 1
-			if ee, ok := err.(*exec.ExitError); ok {
-				code = uint32(ee.ExitCode())
-			}
-		}
-		status(code)
 	}
+	out, _ := s.probeOut.Load().(string)
+	_, _ = ch.Write([]byte(out))
+	status(0)
+}
+
+// runKillProbe beantwortet die KILL-Prüfung (bulkKillProbeCommand) nach
+// sftpKillMode. Das Signal kommt über sig; ohne Signal endet der Befehl nie
+// von selbst (er schläft, bis der Kanal zu ist), außer in sftpKillExitNow.
+func (s *sftpTestServer) runKillProbe(ch ssh.Channel, status func(uint32), sig <-chan string, gone <-chan struct{}) {
+	s.killProbeCount.Add(1)
+	defer s.killProbeEnded.Add(1)
+	mode := sftpKillMode(s.killMode.Load())
+	switch mode {
+	case sftpKillExitNow:
+		status(0)
+		return
+	case sftpKillIgnore:
+		<-gone
+		return
+	}
+	exitSignal := func(name string) {
+		_, _ = ch.SendRequest("exit-signal", false, ssh.Marshal(sftpExitSignalMsg{Signal: name}))
+		_ = ch.Close()
+	}
+	for {
+		select {
+		case name := <-sig:
+			switch mode {
+			case sftpKillSignal:
+				if name != "KILL" {
+					continue
+				}
+				exitSignal("KILL")
+			case sftpKillTerm:
+				exitSignal("TERM")
+			case sftpKillExitOnSignal:
+				status(0)
+			case sftpKillExitCode:
+				status(137)
+			}
+			return
+		case <-gone:
+			return
+		}
+	}
+}
+
+// runBulkCommand beantwortet rm- und mkdir-Befehle nach sftpBulkMode. Der
+// Server liest zuerst ganz stdin im Format des festen Befehls (Audit Build 92:
+// "Basis\n", beim rm "Prüfdateiname\n", danach NUL-getrennte "./name"-Einträge)
+// und führt NUR aus, wenn Basis und jeder Eintrag unterhalb des
+// Testverzeichnisses liegen (Basis bereinigt, Einträge mit "./" und ohne "."-
+// oder ".."-Komponente, nie das Verzeichnis selbst); sonst lehnt er den Befehl
+// ab und merkt das (refused). So kann ein Fehler im Produktivcode im Test nie
+// fremde Dateien treffen. Für die Prüfungen der Tests setzt er die Einträge
+// wieder zu absoluten Pfaden zusammen (paths, Basis + "/" + Name; Basis "/"
+// ist ohnehin abgelehnt) - die Reihenfolge bleibt, bei rm ist der letzte die
+// Prüfdatei.
+//
+// @author Kurt Ingwer
+// @date   2026-12-01 19:52
+func (s *sftpTestServer) runBulkCommand(ch ssh.Channel, command string, status func(uint32)) {
+	input, _ := io.ReadAll(ch)
+	run := s.parseBulkInput(command, input)
+	run.command = command
+	if !run.refused {
+		if fi, err := os.Lstat(run.paths[len(run.paths)-1]); err == nil {
+			run.lastFound, run.lastMode, run.lastSize = true, fi.Mode(), fi.Size()
+		}
+	}
+	s.bulkMu.Lock()
+	s.bulkRuns = append(s.bulkRuns, run)
+	s.bulkMu.Unlock()
+	select {
+	case s.bulkStarted <- command:
+	default:
+	}
+	refused := run.refused
+	if refused {
+		_, _ = ch.Stderr().Write([]byte("test server: path outside the test directory\n"))
+		status(97)
+		return
+	}
+	mode := sftpBulkMode(s.bulkMode.Load())
+	if s.bulkNormalRuns.Load() > 0 && s.bulkNormalRuns.Add(-1) >= 0 {
+		mode = sftpBulkReal
+	}
+	switch mode {
+	case sftpBulkHang:
+		return
+	case sftpBulkFailBefore:
+		status(1)
+		return
+	case sftpBulkStderr:
+		_, _ = ch.Stderr().Write([]byte("boom \x1b[2J\x07 failed\n"))
+		status(0)
+		return
+	}
+	cmd := exec.Command("/bin/sh", "-c", command)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(input), ch, ch.Stderr()
+	code := uint32(0)
+	if err := cmd.Run(); err != nil {
+		code = 1
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = uint32(ee.ExitCode())
+		}
+	}
+	if mode == sftpBulkFailAfter {
+		code = 1
+	}
+	status(code)
+}
+
+// parseBulkInput zerlegt stdin eines rm-/mkdir-Befehls (Format siehe
+// runBulkCommand) und prüft alles gegen das Testverzeichnis des Servers. Jede
+// Abweichung (kein Zeilenumbruch, Basis nicht bereinigt oder außerhalb, Eintrag
+// ohne "./", mit ".."-Komponente oder leer, keine Einträge) heißt refused.
+//
+// @param command - fester Befehlstext (rm hat eine Zeile mehr als mkdir)
+// @param input - gesamte Eingabe
+// @return sftpBulkRun - Lauf (paths = zusammengesetzte absolute Pfade)
+// @author Kurt Ingwer
+// @date   2026-12-01 19:52
+func (s *sftpTestServer) parseBulkInput(command string, input []byte) sftpBulkRun {
+	run := sftpBulkRun{refused: true, input: append([]byte(nil), input...)}
+	rest := string(input)
+	base, rest, ok := strings.Cut(rest, "\n")
+	if !ok {
+		return run
+	}
+	run.base = base
+	if command == bulkRemoveCommand {
+		probe, r, ok := strings.Cut(rest, "\n")
+		if !ok {
+			return run
+		}
+		run.probeName, rest = probe, r
+	}
+	if base != s.root && !strings.HasPrefix(base, s.root+"/") || filepath.Clean(base) != base {
+		return run
+	}
+	for _, rel := range strings.Split(rest, "\x00") {
+		if rel == "" {
+			continue
+		}
+		run.rels = append(run.rels, rel)
+		name, found := strings.CutPrefix(rel, "./")
+		if !found || name == "" || name == "." || strings.HasPrefix(name, "/") || filepath.Clean(name) != name || name == ".." || strings.HasPrefix(name, "../") {
+			return run
+		}
+		run.paths = append(run.paths, base+"/"+name)
+	}
+	if len(run.paths) == 0 {
+		return run
+	}
+	run.refused = false
+	return run
+}
+
+// bulkRunsOf liefert die gemerkten rm- bzw. mkdir-Befehle mit dem Text command
+// (leer = alle).
+func (s *sftpTestServer) bulkRunsOf(command string) []sftpBulkRun {
+	s.bulkMu.Lock()
+	defer s.bulkMu.Unlock()
+	var out []sftpBulkRun
+	for _, r := range s.bulkRuns {
+		if command == "" || r.command == command {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// signalsSeen liefert die bisher gemeldeten Signalnamen (aller Kanäle).
+func (s *sftpTestServer) signalsSeen() []string {
+	s.bulkMu.Lock()
+	defer s.bulkMu.Unlock()
+	var out []string
+	for _, r := range s.signals {
+		out = append(out, r.signal)
+	}
+	return out
+}
+
+// signalsSeenFor liefert die Signalnamen, die an Kanäle mit genau diesem
+// Befehl gingen (z. B. KILL an rm nach Esc, getrennt vom KILL der Prüfung).
+func (s *sftpTestServer) signalsSeenFor(command string) []string {
+	s.bulkMu.Lock()
+	defer s.bulkMu.Unlock()
+	var out []string
+	for _, r := range s.signals {
+		if r.command == command {
+			out = append(out, r.signal)
+		}
+	}
+	return out
 }
 
 // dialSFTPFS verbindet sich mit dem Server (Host-Key fest) und ruft newSFTPFS

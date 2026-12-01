@@ -224,6 +224,18 @@ connection until the end of the session. Measured at about 30 ms latency: 30,000
 directories take 0.34 s with `find` and 119 s with the parallel SFTP fallback; before Build 90
 the same tree was read strictly one directory after the other, which took far longer still.
 
+While copying, the progress window shows the file that is **currently being transferred** (the most
+recently started one that is still running, refreshed at most every 100 ms); until Build 91 it showed the
+last file of the list. New directories on a server are created with a single command when a copy
+creates 8 or more of them (GNU or uutils `mkdir`, mode 0700), with a fallback per directory.
+If `find` fails after a lost connection, it gets one new attempt after reconnecting; after 2 failed
+attempts (or 3 network drops) it stays off until the file manager is closed.
+
+**File names on screen:** characters whose width differs between terminals (emoji with skin tone or
+joiners, flags, variation selectors, some Indic vowel signs) are shown as `?` in the panels, dialogs and
+log, so that the screen no longer shifts. The real names are untouched for copying, moving and deleting.
+Umlauts, accents, CJK and box-drawing characters stay as they are.
+
 **Moving (`F6`)** works like copying; each file is deleted from the source only after
 its copy has arrived completely. Whatever failed or was skipped stays in the source and
 stays marked. A target that is the source itself (e.g. two connection entries for the
@@ -243,6 +255,17 @@ only directories are ever removed in this step, never a file.
 target. `Esc` stops a running deletion. The directory contents are read in parallel beforehand;
 checking and deleting still happen one entry after the other, and the whole directory chain is
 checked again when entering every directory.
+
+*Fast deletion on Linux servers (Build 92):* if the server runs Linux with GNU `rm`, deleting is
+done by ONE `rm -rf --one-file-system` command over the same connection instead of one SFTP
+request per entry – 50,000 files take about 0.1 s instead of minutes. This is only used after a
+one-time check per connection that `Esc` can really stop `rm` on that server (servers with
+`ForceCommand`, `command=` in `authorized_keys` or OpenSSH older than 7.9 keep the old way), and
+after a dry run with a small check file that proves that the command and SFTP see the same files.
+The marked top-level entries are checked as before; the window says *Deleting on the server …*
+and ends with *Deleted on the server* (no count). Whatever `rm` could not remove (no permission,
+mounted file system) is deleted by the old way with the old error messages. Without GNU `rm`
+(e.g. BusyBox) nothing changes.
 
 **Lost connection:** if a panel's connection breaks (also when only the SFTP session dies),
 the panel reconnects once at the next reading – `Enter` into a directory, `Ctrl+R`, or the

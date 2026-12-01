@@ -12,13 +12,15 @@
 //     damit ein versehentliches F8-Enter nichts zerstört. Verzeichnisse
 //     werden samt Inhalt gelöscht (der Dialog weist darauf hin), Symlinks
 //     nie verfolgt. Das Löschen läuft als Goroutine (runDelete,
-//     filemanager_delete.go); Esc bricht ab.
+//     filemanager_delete.go); Esc bricht ab. Auf Servern mit GNU coreutils
+//     löscht ein rm-Befehl (Build 92); solange er läuft, zeigt der Dialog
+//     statt der Zahl nur den Zustand (fmDeleteBusyLine).
 //
 // Nach F6/F8 bleiben Einträge, die nicht vollständig bearbeitet wurden,
 // markiert; der Cursor bleibt an seiner Stelle.
 //
 // @author Kurt Ingwer
-// @date   2026-11-13 09:08
+// @date   2026-11-16 22:48
 package main
 
 import (
@@ -266,18 +268,23 @@ func (m AppModel) fmOpenDeleteConfirm() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// fmStartDelete startet das Löschen im Hintergrund.
+// fmStartDelete startet das Löschen im Hintergrund. Das Protokoll erhält
+// den Weg des Löschens (rm auf dem Server oder SFTP, Build 92).
 //
 // @return tea.Model - Modell mit Fortschrittsdialog
 // @return tea.Cmd - wartet auf die erste Meldung
-// @date   2026-10-22 05:17
+// @date   2026-11-16 22:48
 func (m AppModel) fmStartDelete() (tea.Model, tea.Cmd) {
 	panel := m.fm.panels[m.fm.del.side]
 	ctx, cancel := context.WithCancel(context.Background())
 	m.fm.del.cancel = cancel
 	m.fm.del.events = make(chan deleteEvent, 64)
 	m.fm.del.progress = deleteProgress{}
-	go runDelete(ctx, deleteRequest{fs: panel.fs, dir: panel.path, names: m.fm.del.names}, m.fm.del.events)
+	req := deleteRequest{fs: panel.fs, dir: panel.path, names: m.fm.del.names}
+	if m.sshManager != nil && m.sshManager.logger != nil {
+		req.logf = m.sshManager.logger.Info
+	}
+	go runDelete(ctx, req, m.fm.del.events)
 	m.fm.dialog = fmDialogDeleting
 	return m, m.waitDeleteEvent()
 }
@@ -318,7 +325,7 @@ func (m AppModel) handleFMDeleteEvent(msg fmDeleteEventMsg) (tea.Model, tea.Cmd)
 // @param result - Ergebnis
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Neuladen des Fensters
-// @date   2026-10-22 05:17
+// @date   2026-11-16 22:48
 func (m AppModel) fmFinishDelete(result deleteResult) (tea.Model, tea.Cmd) {
 	if m.fm.del.cancel != nil {
 		m.fm.del.cancel()
@@ -330,7 +337,7 @@ func (m AppModel) fmFinishDelete(result deleteResult) (tea.Model, tea.Cmd) {
 	case len(result.failures) > 0:
 		m.fm.message = fmt.Sprintf(m.tr(txtFMDeleteErrors), len(result.failures), m.fmDescribeFailure(result.failures[0]))
 	default:
-		m.fm.message = fmt.Sprintf(m.tr(txtFMDeleteDone), result.deleted)
+		m.fm.message = m.fmDeleteDoneText(result)
 	}
 	side := m.fm.del.side
 	focus, cursor := m.fmPanelFocus(side)
@@ -397,7 +404,40 @@ func (m AppModel) fmOpsDialogLines(inner int) (string, []string, string) {
 			fitWidthLeft(sanitizeFileName(p.current), inner),
 			fmt.Sprintf(m.tr(txtFMDeleteProgress), p.done),
 		}
+		if p.serverBusy {
+			// rm läuft auf dem Server: keine Zahlen (Build 92)
+			lines[1] = m.fmDeleteBusyLine(inner)
+		}
 		return m.tr(txtFMDeleteTitle), lines, m.tr(txtFMCancelHelp)
 	}
 	return "", nil, ""
+}
+
+// fmDeleteDoneText liefert die Meldung nach erfolgreichem Löschen. Hat rm
+// auf dem Server oberste Einträge gelöscht (result.bulk > 0), ist die Zahl
+// aller gelöschten Einträge unbekannt (rm zählt nicht).
+//
+// Dann lautet die Meldung nur "Auf dem Server gelöscht"
+// (txtFMDeleteDoneServer), sonst wie bisher "%d Einträge gelöscht".
+//
+// @param result - Ergebnis ohne Fehler und ohne Abbruch
+// @return string - Meldung
+// @date   2026-11-16 23:20
+func (m AppModel) fmDeleteDoneText(result deleteResult) string {
+	if result.bulk > 0 {
+		return m.tr(txtFMDeleteDoneServer)
+	}
+	return fmt.Sprintf(m.tr(txtFMDeleteDone), result.deleted)
+}
+
+// fmDeleteBusyLine liefert die zweite Zeile des Löschdialogs, während rm
+// auf dem Server läuft (statt "%d gelöscht").
+//
+// Text: "Löscht auf dem Server …" (txtFMDeleteServerBusy).
+//
+// @param inner - Innenbreite des Dialogs
+// @return string - Zeile
+// @date   2026-11-16 23:20
+func (m AppModel) fmDeleteBusyLine(inner int) string {
+	return fitWidthLeft(m.tr(txtFMDeleteServerBusy), inner)
 }

@@ -12,8 +12,12 @@
 // wirkte nicht, und die Temp-Datei blieb liegen (Fund 2026-10-24: 623 MB
 // Rest mitten in einem Block).
 //
+// Für den find-Schnellweg (Build 92) trägt sftpFS zusätzlich den Zähler der
+// Fehlversuche seiner Verbindungskette (scanFailureBudget) und eine
+// Lebendprüfung per Keepalive (checkConnectionAlive).
+//
 // @author Kurt Ingwer
-// @date   2026-11-16 12:13
+// @date   2026-11-16 19:09
 package main
 
 import (
@@ -71,6 +75,61 @@ type sftpFS struct {
 	// find-Schnellweg für diese Verbindung abgeschaltet (nach hängendem
 	// Kanal, Leerlauf- oder Zeitlimit; fastScanSwitch)
 	noFastScan atomic.Bool
+	// Fehlversuche des Schnellwegs der Verbindungskette dieses Fensters
+	// (fastScanBudgetHolder; das Neu-Verbinden reicht es weiter, nil =
+	// noch keins)
+	scanBudget atomic.Pointer[fastScanBudget]
+	// Ergebnis der einmaligen Prüfung auf GNU coreutils für gebündelte
+	// Exec-Befehle (rm, mkdir; bulkAvailable, filemanager_exec.go)
+	bulk bulkProbe
+}
+
+// scanFailureBudget liefert das Budget der Fehlversuche (legt es beim
+// ersten Aufruf an; fastScanBudgetHolder).
+//
+// @return *fastScanBudget - Budget (nil nur ohne Verbindung)
+// @date   2026-11-16 19:09
+func (s *sftpFS) scanFailureBudget() *fastScanBudget {
+	if s == nil {
+		return nil
+	}
+	if b := s.scanBudget.Load(); b != nil {
+		return b
+	}
+	s.scanBudget.CompareAndSwap(nil, &fastScanBudget{})
+	return s.scanBudget.Load()
+}
+
+// adoptScanFailureBudget übernimmt beim Neu-Verbinden das Budget der alten
+// Verbindung (inheritFastScanOff).
+//
+// @param b - Budget der alten Verbindung (nil = nichts tun)
+// @date   2026-11-16 19:09
+func (s *sftpFS) adoptScanFailureBudget(b *fastScanBudget) {
+	if s == nil || b == nil {
+		return
+	}
+	s.scanBudget.Store(b)
+}
+
+// checkConnectionAlive prüft, ob die SSH-Verbindung noch antwortet
+// (Lebendprüfung des Schnellwegs, connectionLiveChecker): globale Anfrage
+// keepalive@openssh.com mit Antwort. Jede Antwort zählt, auch eine
+// Ablehnung - der Server lebt. Kann blockieren, bis die Verbindung endet;
+// Aufrufer setzen die Frist (startLiveProbe).
+//
+// @return error - nil = antwortet, errLiveCheckUnavailable = nicht prüfbar,
+// sonst Verbindung zu bzw. abgerissen
+// @date   2026-11-16 19:09
+func (s *sftpFS) checkConnectionAlive() error {
+	if s == nil || s.sshClient == nil {
+		return errLiveCheckUnavailable
+	}
+	if s.connectionLost() {
+		return errConnectionLost
+	}
+	_, _, err := s.sshClient.SendRequest("keepalive@openssh.com", true, nil)
+	return err
 }
 
 // disableFastScanForSession schaltet den find-Schnellweg für diese

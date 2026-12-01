@@ -4,7 +4,7 @@
 
 ### Datei-Manager: Austausch eines Verzeichnisses während des Kopierens (Restrisiko)
 
-**Dateien:** `src/filemanager_copy.go`
+**Dateien:** `src/filemanager_copy.go`, `src/filemanager_dirbatch.go`
 **Schweregrad:** NIEDRIG
 
 Wer im Zielverzeichnis schreiben darf, könnte ein gerade angelegtes bzw. vorhandenes
@@ -13,10 +13,15 @@ Folgende Dateien landen dann im Ziel des Links. SFTP bietet keine `openat()`/`O_
 Operationen für Pfadbestandteile, daher nicht vollständig vermeidbar. Abschwächung: neue
 Verzeichnisse sind während des Kopierens 0700, jede Datei wird exklusiv (`O_EXCL`) unter
 Temp-Namen angelegt. Nur relevant bei Zielverzeichnissen, in die Dritte schreiben dürfen.
+Das mkdir-Bündel (Build 92) arbeitet seit dem Audit vom 2026-11-30 mit festem
+Arbeitsverzeichnis (`cd -P` in das neue Verzeichnis X, `pwd -P` = X, relative Pfade). Wer im
+Elternverzeichnis von X schreiben darf, kann X aber vor dem `cd` durch ein eigenes echtes
+Verzeichnis ersetzen; dann entstehen die leeren 0700-Verzeichnisse dort, und das folgende
+Kopieren per SFTP landet ebenfalls dort (dasselbe Restrisiko wie oben).
 
 ### Datei-Manager: Austausch eines Verzeichnisses während des Löschens (Restrisiko)
 
-**Dateien:** `src/filemanager_delete.go`
+**Dateien:** `src/filemanager_delete.go`, `src/filemanager_delete_bulk.go`, `src/filemanager_exec.go`
 **Schweregrad:** NIEDRIG
 
 Zwischen `Lstat` (Eintrag ist ein Verzeichnis) und `ReadDir`/`Remove` seines Inhalts könnte
@@ -35,6 +40,55 @@ Großelternverzeichnisses mitten in einem großen Verzeichnis kann so höchstens
 restliche Einträge treffen, deren Pfad durch den Link auf gleich aufgebaute Ziele führt.
 Übrig bleibt sonst das kurze Fenster zwischen Prüfung und `Remove`. Nur
 relevant beim Löschen in Verzeichnissen, in die Dritte schreiben dürfen.
+
+**rm-Weg (Build 92, Linux-Server mit GNU rm):** Bis zum Audit vom 2026-11-30 bekam rm
+absolute Pfade; ein Austausch des Fensterverzeichnisses gegen einen Symlink während rm noch
+am ersten Eintrag arbeitete, lenkte die folgenden Einträge in das Linkziel (HOCH, behoben,
+siehe SECURITY_FIXED.md). Seitdem wechselt der Befehl per `cd -P` in das kanonische
+Fensterverzeichnis, belegt per `pwd -P` und Prüfdatei VOR dem ersten Löschen, dass es das von
+SFTP geprüfte ist, und löscht nur relative Namen; unterhalb jedes Eintrags folgt GNU rm keinem
+Symlink. Was bleibt:
+- **Austausch gegen ein anderes echtes Verzeichnis (NIEDRIG, nicht nachgestellt; präzisiert
+  nach dem Gegen-Audit vom 2026-12-01):** Wer im Elternverzeichnis schreiben darf, kann das
+  Fensterverzeichnis zwischen SFTP-Prüfung und `cd` durch ein anderes echtes Verzeichnis
+  ersetzen und die Prüfdatei hineinschieben. rm löscht dann die markierten Namen in
+  JEDEM Verzeichnis, das die Angreiferin an den Pfad des Fensterverzeichnisses bringen kann
+  UND in das sie die Prüfdatei schreiben kann – nicht nur in ihren eigenen Verzeichnissen.
+  Theoretisches Beispiel: ein fremdes, für sie beschreibbares Sticky-Verzeichnis, das direkt
+  in einem ihr gehörenden Ordner liegt; Umbenennen im selben Elternordner braucht kein
+  Schreibrecht auf das Verzeichnis selbst. Getroffen werden dort nur gleichnamige Einträge
+  (gleichnamige Symlinks entfernt rm nur als Link, unterhalb folgt GNU rm keinem Symlink).
+  Keine Verschlechterung: Der bisherige SFTP-Weg prüft die Identität des Verzeichnisses
+  ebenso wenig (nur Lstat-Zustand und RealPath, die ein solcher Austausch beide besteht).
+- Die Lstats nach rm gehen über absolute Pfade. Ein Austausch während dieser Lstats, der vor
+  der folgenden Prüfung des Fensterverzeichnisses rückgängig gemacht wird, kann die Meldung
+  verfälschen (ein Eintrag gilt als gelöscht, obwohl rm ihn z. B. mangels Rechten stehen
+  ließ). Dasselbe gilt, wenn der Nutzer genau während dieser Lstats Esc drückt: Dann
+  entfällt die Prüfung des Fensterverzeichnisses, damit Esc keine weiteren Serveranfragen
+  auslöst und die per rm gelöschten Namen ihre Markierung verlieren. Es wird dadurch
+  nichts zusätzlich gelöscht.
+- Server, deren `realpath` Symlinks nicht auflöst: Das Fensterverzeichnis ist dann womöglich
+  nicht kanonisch, `pwd -P` weicht ab (Exit 92), rm ist für die Verbindung aus und es gilt
+  der SFTP-Weg (nur langsamer).
+
+### Datei-Manager: Esc beendet rm nicht hinter einem signalschluckenden Wrapper (Restrisiko)
+
+**Dateien:** `src/filemanager_exec.go` (`probeBulkKill`, `bulkKillProbeCommand`)
+**Schweregrad:** NIEDRIG
+
+Beim Löschen per rm (Build 92) sendet Esc das Signal KILL an den Befehl. Damit rm danach
+wirklich endet, gibt ssh-easy rm je Verbindung erst frei, wenn ein harmloser Prüfbefehl
+(`sh -c 'exec sleep 30'`) auf genau diesem Weg mit Exit-Signal KILL endet (`ForceCommand`
+bzw. `command=` lehnen Signale ab, OpenSSH vor 7.9 kennt sie nicht; dann bleibt rm aus).
+Ein Wrapper auf dem Server (ForceCommand-Skript o. ä.), der Signale für echte Befehle
+schluckt, den Prüfbefehl aber selbst mit KILL beendet oder ein Exit-Signal KILL vortäuscht,
+besteht die Prüfung. Nach Esc liefe rm dann weiter und löschte die markierten Einträge
+vollständig. Betroffen ist nur, was der Nutzer ohnehin zum Löschen bestätigt hat (j/y); es
+wird nichts anderes gelöscht. Ein solcher Wrapper kann auch jeden anderen Befehl verfälschen
+und ist nicht vertrauenswürdig.
+
+**Maßnahme:** Akzeptiert (Nutzerentscheidung 2026-11-16 für den rm-Weg). Abschalten ginge
+nur im Code (`bulkEnabled`).
 
 ### Datei-Manager: unbegrenzte Verzeichnisliste beim Anzeigen (Restrisiko)
 

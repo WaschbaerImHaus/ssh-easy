@@ -28,13 +28,18 @@
 // angekommene Datei in der Quelle gelöscht, am Ende auch die leer
 // gewordenen Verzeichnisse (siehe filemanager_move.go). Auf demselben
 // Konto wird stattdessen zuerst umbenannt (renameMoved, Build 90).
-// Das Erfassen steht in filemanager_scan.go.
+// Das Erfassen steht in filemanager_scan.go. Neue Teilbäume auf Servern
+// mit GNU coreutils legt ein gebündeltes mkdir an (filemanager_dirbatch.go,
+// Build 92).
+//
+// Fortschrittsmeldungen (laufender Eintrag, 100-ms-Drosselung) stehen in
+// filemanager_progress.go (Build 92).
 //
 // Die Funktion kennt keine Oberfläche: Sie meldet Fortschritt, Rückfragen
 // und das Ergebnis als copyEvent und wartet bei Rückfragen auf eine Antwort.
 //
 // @author Kurt Ingwer
-// @date   2026-11-15 15:03
+// @date   2026-11-30 12:47
 package main
 
 import (
@@ -49,6 +54,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -347,11 +353,35 @@ type copyRun struct {
 	assigned map[string]bool
 	// Laufende Übertragungen der Arbeiter (targetInfo wartet bei Kollisionen)
 	inflight sync.WaitGroup
-	// Schützt progress, lastSent, result und incomplete: Arbeiter
-	// übertragen gleichzeitig (filemanager_transfer.go)
+	// Schützt progress, lastSent, result, incomplete und die Felder der
+	// Fortschrittsmeldung (active ... progressClosed): Arbeiter übertragen
+	// gleichzeitig (filemanager_transfer.go)
 	mu sync.Mutex
+	// Gerade bearbeitete Einträge (Nummer -> Quellpfad) für die Anzeige
+	// (Build 92, filemanager_progress.go); activeSeq zählt hoch
+	active    map[uint64]string
+	activeSeq uint64
+	// Zurückgehaltene Meldung wartet auf ihren Zeitgeber (progressTimer);
+	// progressGen macht ältere Zeitgeber ungültig; nach closeProgress keine
+	// Meldung mehr
+	progressTimer   *time.Timer
+	progressPending bool
+	progressGen     uint64
+	progressClosed  bool
 	// Hält alle Arbeiter an (Abbruch per Rückfrage oder Fehler des Kontexts)
 	cancel context.CancelFunc
+	// Gebündeltes mkdir (Build 92, filemanager_dirbatch.go), nur dispatch:
+	// Verzeichnisse, die ein mkdir-Befehl anlegt (rel -> eigener Auftrag)
+	batchJobs map[string]*dirJob
+	// Verzeichnisse in zu kleinen oder ungeeigneten neuen Teilbäumen (nicht
+	// erneut prüfen)
+	batchSkip map[string]bool
+	// Massenbefehle am Ziel: 0 = noch nicht geprüft, 1 = nutzbar, 2 = nicht
+	batchState int
+	batchExec  bulkExecer
+	// Bündel für den Rest des Laufs aus (runDirBatch, eigene Goroutine:
+	// mkdir hat nachweislich einen anderen Baum gesehen als SFTP)
+	batchOff atomic.Bool
 }
 
 // runCopy führt einen Kopierauftrag aus und meldet am Ende genau ein
@@ -363,14 +393,16 @@ type copyRun struct {
 // @param req - Auftrag
 // @param events - Kanal für Fortschritt, Rückfragen und Ergebnis
 // @param answers - Kanal für Antworten auf Rückfragen
-// @date   2026-11-13 09:08
+// @date   2026-12-01 16:05
 func runCopy(ctx context.Context, req copyRequest, events chan<- copyEvent, answers <-chan copyConflictAnswer) {
 	run, cancel := newCopyRun(ctx, req, events, answers)
 	defer cancel()
-	run.progress.scanning = true
+	// progress nur unter r.mu: ein Zeitgeber aus countScanned
+	// (flushProgress) kann gleichzeitig lesen
+	run.setScanning(true)
 	run.renameMoved()
 	nodes := run.scan()
-	run.progress.scanning = false
+	run.setScanning(false)
 	if run.limitHit {
 		// Grenze erreicht: gar nichts kopieren (schon Umbenanntes ist fertig)
 		nodes = nil
@@ -395,6 +427,9 @@ func runCopy(ctx context.Context, req copyRequest, events chan<- copyEvent, answ
 			run.result.copiedNames = append(run.result.copiedNames, name)
 		}
 	}
+	// Endstand ohne laufenden Eintrag, danach keine Meldung mehr (sonst
+	// stünde ein veralteter Name da oder ein Zeitgeber käme nach dem Ergebnis)
+	run.closeProgress()
 	result := run.result
 	events <- copyEvent{result: &result}
 }
@@ -426,6 +461,8 @@ func newCopyRun(ctx context.Context, req copyRequest, events chan<- copyEvent, a
 		dirJobs:    map[string]*dirJob{},
 		dirSlots:   make(chan struct{}, max(copyParallel, 1)),
 		dirPending: make(chan struct{}, copyMaxPendingDirs),
+		batchJobs:  map[string]*dirJob{},
+		batchSkip:  map[string]bool{},
 	}
 	return run, cancel
 }
@@ -545,14 +582,16 @@ func (r *copyRun) copyAll(nodes []copyNode) {
 
 // dispatch geht die erfassten Einträge der Reihe nach durch: Verzeichnisse,
 // Symlinks und Rückfragen erledigt er selbst, Dateien übergibt er den
-// Arbeitern.
+// Arbeitern. Verzeichnisse, die ein gebündeltes mkdir anlegt (Build 92,
+// planDirBatch), übernehmen nur dessen Auftrag - ihr Teilbaum ist neu, am
+// Ziel muss nichts abgefragt werden.
 //
 // @param nodes - Erfasste Einträge
 // @param jobs - Aufträge an die Arbeiter
 // @return bool - false = Vorgang abgebrochen
-// @date   2026-10-24 20:29
+// @date   2026-11-30 12:47
 func (r *copyRun) dispatch(nodes []copyNode, jobs chan<- copyJob) bool {
-	for _, node := range nodes {
+	for i, node := range nodes {
 		if r.ctx.Err() != nil {
 			return false
 		}
@@ -562,9 +601,8 @@ func (r *copyRun) dispatch(nodes []copyNode, jobs chan<- copyJob) bool {
 		}
 		srcPath := path.Join(r.req.srcDir, node.rel)
 		dstPath := path.Join(r.req.dstDir, node.rel)
-		r.mu.Lock()
-		r.progress.current = srcPath
-		r.mu.Unlock()
+		// Der angezeigte Name kommt nicht mehr von hier: dispatch eilt den
+		// Arbeitern voraus (Build 92, beginActive in filemanager_progress.go)
 		r.sendProgress(false)
 
 		// Zweite Sicherung: Ziel muss im Zielverzeichnis liegen
@@ -579,6 +617,11 @@ func (r *copyRun) dispatch(nodes []copyNode, jobs chan<- copyJob) bool {
 			r.fail(node, dstPath, errSameFile)
 			r.skipDir(node)
 			r.countSkipped(node)
+			continue
+		}
+		if job, ok := r.batchJobs[node.rel]; ok {
+			// Legt das gebündelte mkdir an (neuer Teilbaum)
+			r.adoptBatchDir(node, dstPath, job)
 			continue
 		}
 		existing, exists, skip := r.targetInfo(node.rel, dstPath)
@@ -605,7 +648,7 @@ func (r *copyRun) dispatch(nodes []copyNode, jobs chan<- copyJob) bool {
 
 		switch {
 		case node.info.IsDir():
-			r.copyDir(node, dstPath, existing, exists)
+			r.copyDir(node, dstPath, existing, exists, nodes[i+1:])
 		case node.info.Mode()&os.ModeSymlink != 0:
 			if !r.copySymlink(node, srcPath, dstPath, existing, exists) {
 				return false
@@ -619,10 +662,18 @@ func (r *copyRun) dispatch(nodes []copyNode, jobs chan<- copyJob) bool {
 	return true
 }
 
-// copyDir legt ein Verzeichnis an bzw. führt es mit einem vorhandenen zusammen.
+// copyDir legt ein Verzeichnis an bzw. führt es mit einem vorhandenen
+// zusammen. Ein neues Verzeichnis entsteht wie bisher per startDirJob; die
+// Verzeichnisse seines (ganz neuen) Teilbaums legt danach auf Servern mit
+// GNU coreutils ein einziger mkdir-Befehl an (planDirBatch, Build 92).
 //
-// @date   2026-10-24 20:29
-func (r *copyRun) copyDir(node copyNode, dstPath string, existing os.FileInfo, exists bool) {
+// @param node - Verzeichnis
+// @param dstPath - Zielpfad
+// @param existing - vorhandenes Ziel (nur wenn exists)
+// @param exists - Ziel vorhanden?
+// @param rest - die folgenden erfassten Einträge (Teilbaum am Anfang)
+// @date   2026-11-16 22:48
+func (r *copyRun) copyDir(node copyNode, dstPath string, existing os.FileInfo, exists bool, rest []copyNode) {
 	if exists {
 		if !existing.IsDir() {
 			r.fail(node, dstPath, errTargetTypeMismatch)
@@ -647,15 +698,18 @@ func (r *copyRun) copyDir(node copyNode, dstPath string, existing os.FileInfo, e
 	// Neu angelegt = leer: Einträge darin muss niemand mehr abfragen
 	r.dstDirs[dstPath] = newTargetListing(nil)
 	r.createdDirs = append(r.createdDirs, node)
+	r.planDirBatch(node, dstPath, job, rest)
 }
 
 // copySymlink legt den Symlink am Ziel neu an (gleiches Linkziel); vom
 // Server auf den PC (safeLinksOnly) wird er nur gemeldet.
 //
 // @return bool - false = Vorgang abgebrochen
-// @date   2026-10-22 08:20
+// @date   2026-11-30 12:47
 func (r *copyRun) copySymlink(node copyNode, srcPath, dstPath string, existing os.FileInfo, exists bool) bool {
 	defer r.countDone(node, 0)
+	// Anlegen macht dispatch selbst: so lange gilt der Symlink als laufend
+	defer r.endActive(r.beginActive(srcPath))
 	if r.req.safeLinksOnly {
 		// Server -> PC: Symlinks gar nicht anlegen. Ein Linkziel lässt sich
 		// als Text nicht sicher prüfen - es kann auf schon vorhandene
@@ -1026,7 +1080,7 @@ func (r *copyRun) countSkipped(node copyNode) {
 // countDone zählt eine (nicht oder fehlerhaft kopierte) Datei als erledigt,
 // damit der Fortschrittsbalken trotzdem 100 % erreicht.
 //
-// @date   2026-10-21 21:03
+// @date   2026-11-30 12:47
 func (r *copyRun) countDone(node copyNode, size int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1034,37 +1088,9 @@ func (r *copyRun) countDone(node copyNode, size int64) {
 	if node.info.Mode().IsRegular() {
 		r.progress.doneBytes = satAdd(r.progress.doneBytes, max(size, 0))
 	}
-	r.sendProgressLocked(true)
-}
-
-// sendProgress meldet den Fortschritt höchstens alle copyProgressInterval
-// (force: sofort). Ist der Kanal voll, wird die Meldung verworfen - die
-// nächste bringt ohnehin den neueren Stand.
-//
-// @param force - ohne Zeitsperre melden
-// @date   2026-10-21 21:03
-func (r *copyRun) sendProgress(force bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.sendProgressLocked(force)
-}
-
-// sendProgressLocked wie sendProgress, r.mu ist bereits gesperrt. Sendet
-// nie blockierend (voller Kanal = Meldung verwerfen), hält die Sperre also
-// nicht lange.
-//
-// @param force - ohne Zeitsperre melden
-// @date   2026-10-23 19:44
-func (r *copyRun) sendProgressLocked(force bool) {
-	if !force && time.Since(r.lastSent) < copyProgressInterval {
-		return
-	}
-	r.lastSent = time.Now()
-	snapshot := r.progress
-	select {
-	case r.events <- copyEvent{progress: &snapshot}:
-	default:
-	}
+	// Gedrosselt (höchstens alle 100 ms, Nachzügler per Zeitgeber): bei
+	// tausenden kleinen Dateien sonst eine Meldung pro Datei (Build 92)
+	r.sendProgressLocked(false)
 }
 
 // writeFileAtomically schreibt Daten sicher in eine entfernte Datei (für

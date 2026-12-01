@@ -102,8 +102,17 @@
 - [x] Datei-Manager: leere Quellverzeichnisse ebenenweise parallel entfernen (nur `RemoveDir`), Symlink-Ziele parallel prüfen, F8 liest parallel vor (Build 90)
 - [x] Update-Suche wiederholt sich alle 6 Stunden, solange kein Update bereitliegt (Build 91; vorher nur beim Start): ein Release, das erscheint, während ssh-easy läuft, wird gefunden; Log mit Version/PID im Start-/Endzeile und Ergebnis jeder Suche
 - [x] Datei-Manager: Neu verbinden nach Verbindungsabriss (Build 90): beim nächsten Einlesen oder mit Strg+R, genau ein Versuch, auch wenn nur die SFTP-Sitzung stirbt; Passwortdialog, Passwort nie gespeichert, known_hosts bleibt Pflicht
+- [x] Datei-Manager: F8 auf Linux-Servern per `xargs -0 rm -rf --one-file-system --` (Nutzerwunsch Build 90, Nutzerentscheidung 2026-11-16, Build 92): nur bei GNU-rm und bestandener KILL-Prüfung (Esc muss rm wirklich beenden können), Vorab-Lauf mit Prüfdatei je Verbindung, oberste Einträge wie bisher geprüft, Rest über den bisherigen Weg; Dialog „Löscht auf dem Server …“, Ergebnis „Auf dem Server gelöscht“; 50.000 Dateien in 105 ms (echter OpenSSH 10.2)
+- [x] Datei-Manager: neue Verzeichnisse mit Server-Ziel gebündelt per `xargs -0 mkdir -m 0700 --` (Build 92): ab 8 Verzeichnissen unter einem neu angelegten Verzeichnis, GNU- oder uutils-mkdir, Lstat-Gegenprobe, Rückfall je Verzeichnis. `chmod` bewusst nicht gebündelt
+- [x] Datei-Manager: `find`-Schnellweg nach dem Neuverbinden erneut versuchen (Nutzerwunsch 2026-11-16, Build 92): Fehlversuchszähler je Datei-Manager-Fenster; ab 2 Fehlversuchen oder 3 Netzabrissen bis zum Schließen aus; Lebendprüfung per `keepalive@openssh.com` (3 s) trennt Netzabriss von hängendem `find`; Esc zählt nie
+- [x] Kopierdialog zeigt die laufende statt der letzten Datei (Nutzerbericht 2026-11-30, Build 92), höchstens alle 100 ms
+- [x] Dateinamen mit Zeichen unklarer Breite erscheinen als „?“ (Nutzerbericht 2026-11-30, Build 92): Bildschirm verschiebt sich nicht mehr; echte Namen bleiben für alle Operationen unverändert
 
 ## Offen
-- [ ] Massenaufrufe per Exec bündeln, wo verfügbar (Nutzerwunsch Build 90, vorgemerkt für Build 92 (verschoben von 91, weil Build 91 ein Bugfix-Build ist); Einzelheiten in OPTIMIZE.md)
-- [ ] Direktübertragung Server → Server per rsync mit eingeschränktem, weitergereichtem Agenten (Nutzerwunsch Build 90, vorgemerkt für Build 93 (verschoben von 92); Einzelheiten in OPTIMIZE.md)
+- [ ] **Build 93** (Nutzerwünsche 2026-11-30):
+  - [ ] Freier Platz je Pfad anzeigen wie im mc (Server per `statvfs@openssh.com`, Lokaler PC per Betriebssystem)
+  - [ ] Dateifilter für die Auflistung und ein Filter für das Auswählen (wie mc „+“/„-“)
+  - [ ] Dateiliste periodisch neu einlesen, je nach Verbindungsgeschwindigkeit und Verzeichnisgröße, ohne die Cursorposition zu verändern: Der Cursor bleibt in derselben Höhe auf derselben Datei. Fehlt die Datei, wird die nächste gewählt. Liegt der Cursor tiefer als das letzte Element, wird das letzte gewählt
+- [ ] **Build 94** (verschoben von 93): Direktübertragung Server → Server per rsync mit eingeschränktem, weitergereichtem Agenten (Nutzerwunsch Build 90; Einzelheiten in OPTIMIZE.md)
+- [ ] F4-Editor: Anzeigebreite von Zeichen unklarer Breite in Dateiinhalten (siehe BUGS.md, Offen)
 - (sonst keine – die drei früheren Punkte OSC-52-Schalter, Suche/Filter in der Liste und unterschiedliche Tunnel-Ports hat der Nutzer am 2026-10-27 gestrichen)

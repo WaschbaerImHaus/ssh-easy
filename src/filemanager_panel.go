@@ -11,7 +11,7 @@
 // Windows "\" einsetzen).
 //
 // @author Kurt Ingwer
-// @date   2026-11-15 09:09
+// @date   2026-11-30 12:47
 package main
 
 import (
@@ -23,8 +23,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 // remoteFS ist der Teil eines entfernten Dateisystems, den der
@@ -419,27 +417,20 @@ func (p *filePanel) location(filePath string) string {
 // vertrauenswürdig: Ein Name mit ESC-Sequenz könnte sonst das lokale
 // Terminal steuern, eine Richtungsumkehr (U+202E) täuscht einen anderen
 // Namen vor ("rechnung<RLO>fdp.exe" erscheint als "rechnungexe.pdf").
-// Die Joiner U+200C/U+200D bleiben: Sie gehören z. B. zur persischen Schrift.
+// Seit Build 92 ist das Ergebnis außerdem zellgenau: Zeichen, deren Breite
+// je nach Terminal schwankt (Emoji-Folgen mit U+200D, U+FE0F,
+// Hautfarben, Regionalflaggen, Vokalzeichen ...), werden ebenfalls "?" -
+// sonst bricht eine Zeile im Terminal um und der Bildschirm verrutscht
+// (Details: displaySafeText in filemanager_display.go). ZWNJ (U+200C,
+// persische Schrift) bleibt, U+200D nicht mehr.
+// Nur für die Anzeige (und das Log): Dateioperationen nutzen immer den
+// echten Namen.
 //
 // @param name - Name vom Server
 // @return string - Gefahrlos anzeigbarer Name
-// @date   2026-10-21 19:45
+// @date   2026-11-30 12:47
 func sanitizeFileName(name string) string {
-	var out strings.Builder
-	for i := 0; i < len(name); {
-		r, size := utf8.DecodeRuneInString(name[i:])
-		i += size
-		if r == utf8.RuneError && size <= 1 {
-			out.WriteByte('?')
-			continue
-		}
-		if unicode.IsControl(r) || (unicode.Is(unicode.Cf, r) && r != '\u200c' && r != '\u200d') {
-			out.WriteByte('?')
-			continue
-		}
-		out.WriteRune(r)
-	}
-	return out.String()
+	return displaySafeText(name)
 }
 
 // formatFileSize liefert die Größe in höchstens 7 Zeichen: bis 9999999

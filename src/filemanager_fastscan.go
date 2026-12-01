@@ -41,8 +41,12 @@
 //
 // Der Lokale PC nutzt den Schnellweg nie (localFS kann kein ListTree).
 //
+// Fehlversuche zählt seit Build 92 filemanager_fastscan_budget.go: nach
+// dem Neu-Verbinden darf find genau einmal neu versuchen, ein Netzabriss
+// zählt nicht.
+//
 // @author Kurt Ingwer
-// @date   2026-11-16 12:13
+// @date   2026-11-16 19:31
 package main
 
 import (
@@ -57,6 +61,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -343,7 +348,7 @@ func validTreeRel(rel string) bool {
 //
 // @param pending - oberste Einträge (ggf. ohne Angaben)
 // @return bool - true = erfasst (oder Grenze erreicht), false = SFTP-Weg
-// @date   2026-11-16 11:37
+// @date   2026-11-16 19:31
 func (r *copyRun) fastScan(pending []*scanEntry) bool {
 	lister, ok := r.req.src.(treeLister)
 	if !ok || r.ctx.Err() != nil {
@@ -355,6 +360,13 @@ func (r *copyRun) fastScan(pending []*scanEntry) bool {
 	}
 	if d, ok := lister.(fastScanSwitch); ok && d.fastScanDisabled() {
 		r.logScan("SFTP (Schnellweg für diese Verbindung abgeschaltet)")
+		return false
+	}
+	if b := fastScanBudgetOf(lister); b != nil && b.exhausted() {
+		// Schon fastScanMaxFailures Fehlversuche oder fastScanMaxLiveDrops
+		// Netzabrisse in diesem Fenster (auch wenn der letzte erst nach dem
+		// Neu-Verbinden gezählt wurde)
+		r.logScan("SFTP (Schnellweg bis Sitzungsende abgeschaltet, %d Fehlversuche, %d Netzabrisse)", b.failureCount(), b.liveDropCount())
 		return false
 	}
 	// Angaben der obersten Einträge (aus der Liste des Quellverzeichnisses
@@ -448,7 +460,12 @@ func (r *copyRun) fastScan(pending []*scanEntry) bool {
 // fastScanSwitch ist ein treeLister, dessen Schnellweg sich für die
 // Dauer der Verbindung abschalten lässt (sftpFS): nach einem hängenden
 // find-Kanal, einem Leerlauf- oder Zeitlimit kostete sonst jedes weitere
-// F5/F6 wieder bis zu fastScanIdleTimeout + fastScanAbortGrace.
+// F5/F6 wieder bis zu fastScanIdleTimeout + fastScanAbortGrace. Der
+// Schalter gilt nur für DIESE Verbindung; ob eine neue Verbindung nach dem
+// Neu-Verbinden find wieder versuchen darf, entscheidet seit Build 92 der
+// Zähler der Fehlversuche (fastScanBudget, filemanager_fastscan_budget.go).
+//
+// @date   2026-11-16 19:09
 type fastScanSwitch interface {
 	// disableFastScanForSession schaltet den Schnellweg ab
 	disableFastScanForSession()
@@ -456,32 +473,58 @@ type fastScanSwitch interface {
 	fastScanDisabled() bool
 }
 
-// disableFastScan schaltet den Schnellweg der Quelle ab (falls möglich)
-// und schreibt das ins Protokoll.
+// disableFastScan schaltet den Schnellweg der Quelle für diese Verbindung
+// ab (falls möglich) und schreibt das ins Protokoll. Gezählt wird der
+// Fehlversuch in fastScanFailed (filemanager_fastscan_budget.go).
 //
 // @param lister - Quelle
 // @param reason - Grund (Zeitlimit, Leerlauf, Trennung)
-// @date   2026-11-15 19:55
-func (r *copyRun) disableFastScan(lister treeLister, reason error) {
+// @return bool - true = jetzt erst abgeschaltet (false: schon aus oder
+// nicht abschaltbar)
+// @date   2026-11-16 19:09
+func (r *copyRun) disableFastScan(lister treeLister, reason error) bool {
 	d, ok := lister.(fastScanSwitch)
 	if !ok || d.fastScanDisabled() {
-		return
+		return false
 	}
 	d.disableFastScanForSession()
 	r.logScan("SFTP ab jetzt für diese Verbindung (find: %v)", reason)
+	return true
 }
 
-// inheritFastScanOff überträgt einen abgeschalteten Schnellweg von der alten
-// auf die neue Verbindung desselben Fensters (Neu-Verbinden,
-// tui_filemanager_reconnect.go). Nach einem hängenden find-Kanal trennt
-// AbortTreeList die Verbindung; ohne Übernahme hinge das nächste F5/F6 über
-// die neue Verbindung wieder fastScanIdleTimeout + fastScanAbortGrace lang
-// und trennte erneut. Gilt nur innerhalb dieser Datei-Manager-Sitzung.
+// inheritFastScanOff reicht beim Neu-Verbinden (tui_filemanager_reconnect.go)
+// den Zustand des Schnellwegs von der alten an die neue Verbindung desselben
+// Fensters weiter. Gilt nur innerhalb dieser Datei-Manager-Sitzung.
+//   - Tragen beide ein Budget (fastScanBudgetHolder, sftpFS): Die neue
+//     Verbindung übernimmt DASSELBE Budget (Zähler der Fehlversuche des
+//     Fensters). Vorher wird höchstens fastScanLiveTimeout auf noch laufende
+//     Lebendprüfungen gewartet, damit der letzte Fehlversuch mitzählt. Unter
+//     fastScanMaxFailures darf die neue Verbindung find wieder versuchen
+//     (genau ein neuer Versuch nach einem Fehlversuch, ein Netzabriss zählt
+//     nicht als Fehlversuch); ab fastScanMaxFailures Fehlversuchen oder
+//     fastScanMaxLiveDrops Netzabrissen ist er auch für sie aus.
+//   - Sonst wie bis Build 91: Ein abgeschalteter Schnellweg bleibt auch für
+//     die neue Verbindung aus (konservativ; sonst hinge das nächste F5/F6
+//     wieder fastScanIdleTimeout + fastScanAbortGrace lang).
 //
 // @param oldFS - bisherige Verbindung (darf nil sein)
 // @param newFS - neue Verbindung
-// @date   2026-11-16 11:37
+// @date   2026-11-16 19:31
 func inheritFastScanOff(oldFS, newFS remoteFS) {
+	if fromB, ok := oldFS.(fastScanBudgetHolder); ok {
+		if toB, ok := newFS.(fastScanBudgetHolder); ok {
+			if budget := fromB.scanFailureBudget(); budget != nil {
+				budget.waitPending()
+				toB.adoptScanFailureBudget(budget)
+				if budget.exhausted() {
+					if to, ok := newFS.(fastScanSwitch); ok {
+						to.disableFastScanForSession()
+					}
+				}
+				return
+			}
+		}
+	}
 	from, ok := oldFS.(fastScanSwitch)
 	if !ok || !from.fastScanDisabled() {
 		return
@@ -528,13 +571,14 @@ type treeListResult struct {
 // nicht aufhalten kann (Audit Build 90) - auch wenn schon das Öffnen des
 // Exec-Kanals hängt. Endet ctx, schließt readTreeList den Kanal; dann:
 //   - Esc (r.ctx beendet): sofort zurück. Esc allein schaltet den
-//     Schnellweg nie ab. Endet der Befehl nicht binnen fastScanAbortGrace,
-//     gilt er als hängend: Schnellweg für diese Verbindung aus, und gab es
-//     schon einen Kanal, trennt AbortTreeList im Hintergrund die
+//     Schnellweg nie ab und zählt nie als Fehlversuch. Endet der Befehl
+//     nicht binnen fastScanAbortGrace, gilt er als hängend: Fehlversuch
+//     (fastScanFailed: Schnellweg für diese Verbindung aus, Zähler), und
+//     gab es schon einen Kanal, trennt AbortTreeList im Hintergrund die
 //     Verbindung (der Vorgang ist ohnehin beendet).
-//   - Zeitlimit oder Leerlauf: Schnellweg für diese Verbindung aus
-//     (disableFastScan), sonst kostete jedes weitere F5/F6 dieselbe
-//     Wartezeit. Hängt schon das Öffnen des Kanals (ListTree kehrt nicht
+//   - Zeitlimit oder Leerlauf: Fehlversuch (fastScanFailed: Schnellweg für
+//     diese Verbindung aus, sonst kostete jedes weitere F5/F6 dieselbe
+//     Wartezeit; gezählt wird nach der Lebendprüfung). Hängt schon das Öffnen des Kanals (ListTree kehrt nicht
 //     zurück), sofort ctx.Err() - Rückfall auf SFTP, die SFTP-Sitzung ist
 //     davon nicht betroffen. Sonst bis fastScanAbortGrace auf das Ende des
 //     Kanals warten, damit der SFTP-Rückfall eine intakte Verbindung hat
@@ -550,12 +594,18 @@ type treeListResult struct {
 // höchstens bis zum Ende der Verbindung - und weil der Schnellweg dann
 // abgeschaltet ist, höchstens einmal je Verbindung.
 //
+// Lebendprüfung (Build 92, filemanager_fastscan_budget.go): Beim Abbruch
+// (Zeitlimit, Leerlauf, Esc mit trennbarer Quelle) startet startLiveProbe
+// im Hintergrund ein Keepalive. Es entscheidet nur, ob ein Fehlversuch
+// zählt (Verbindung antwortet) oder nicht (Netzabriss); Esc, Zeitgrenzen,
+// Schonfrist und AbortTreeList warten nie darauf.
+//
 // @param lister - Quelle
 // @param starts - Startpfade
 // @return []treeRecord - geprüfte Zeilen
 // @return error - Befehl, Ausgabe oder Exit-Status ungültig, context.Cause(ctx)
 // (errFastScanIdle, errFastScanTimeout, nach Esc context.Canceled), errConnectionLost
-// @date   2026-11-16 12:13
+// @date   2026-11-16 19:09
 func (r *copyRun) runTreeList(lister treeLister, starts []string) ([]treeRecord, error) {
 	// Ursachen für das Protokoll: Leerlauf bzw. Zeitlimit statt nur
 	// "context canceled"/"deadline exceeded" (Esc bleibt context.Canceled)
@@ -573,22 +623,37 @@ func (r *copyRun) runTreeList(lister treeLister, starts []string) ([]treeRecord,
 	go func() {
 		done <- readTreeList(ctx, stopIdle, lister, starts, allowed, &started)
 	}()
+	// Ein Lauf zählt höchstens einen Fehlversuch (fastScanFailed); die
+	// Lebendprüfung startet beim Abbruch im Hintergrund und hält nichts auf
+	var probe *liveProbe
+	var failOnce sync.Once
+	fail := func(reason error) {
+		failOnce.Do(func() { r.fastScanFailed(lister, reason, probe) })
+	}
 	select {
 	case res := <-done:
 		if ctx.Err() != nil {
 			if r.ctx.Err() == nil {
 				// Zeitlimit/Leerlauf: Schnellweg für diese Verbindung lassen
-				r.disableFastScan(lister, context.Cause(ctx))
+				probe = startLiveProbe(lister)
+				fail(context.Cause(ctx))
 			}
 			return nil, context.Cause(ctx)
 		}
 		return res.records, res.err
 	case <-ctx.Done():
 	}
+	aborter, canAbort := lister.(treeListAborter)
+	if r.ctx.Err() == nil || canAbort {
+		// Zeitlimit, Leerlauf oder Esc: prüfen, ob die Verbindung selbst
+		// noch antwortet (nur gebraucht, falls es ein Fehlversuch wird)
+		probe = startLiveProbe(lister)
+	}
 	if r.ctx.Err() == nil {
 		// Zeitlimit oder Leerlauf: diese Verbindung liefert find nicht
-		// zuverlässig - bis zum Ende der Sitzung nur noch SFTP
-		r.disableFastScan(lister, context.Cause(ctx))
+		// zuverlässig - für sie nur noch SFTP (ob eine neue Verbindung
+		// es wieder versucht, entscheidet der Zähler)
+		fail(context.Cause(ctx))
 		if !started.Load() {
 			// ListTree ist noch nicht zurück (Öffnen des Kanals oder "exec"
 			// unbeantwortet): nichts zu trennen, die SFTP-Sitzung ist davon
@@ -598,7 +663,6 @@ func (r *copyRun) runTreeList(lister treeLister, starts []string) ([]treeRecord,
 			return nil, context.Cause(ctx)
 		}
 	}
-	aborter, canAbort := lister.(treeListAborter)
 	// Frist einmal lesen; beide Wartewege (auch die Goroutine nach Esc)
 	// laufen gegen denselben Zeitpunkt. Kein "defer timer.Stop()": das
 	// stoppte den Timer der Hintergrund-Goroutine beim Rückkehren, und nach
@@ -616,7 +680,9 @@ func (r *copyRun) runTreeList(lister treeLister, starts []string) ([]treeRecord,
 				// Nicht trennbar: Goroutine bleibt bis zum Ende der Verbindung
 				return nil, context.Cause(ctx)
 			}
-			r.disableFastScan(lister, errTreeListHung)
+			// Schon als Fehlversuch behandelt (oben); ab jetzt sagt ein
+			// Fehler der Lebendprüfung nichts mehr über das Netz
+			probe.aborted.Store(true)
 			aborter.AbortTreeList()
 			r.logScan("find endete nach dem Abbruch nicht, Verbindung getrennt")
 			return nil, &connectionLostError{err: errTreeListHung}
@@ -632,13 +698,15 @@ func (r *copyRun) runTreeList(lister treeLister, starts []string) ([]treeRecord,
 			select {
 			case <-done:
 			case <-timer.C:
-				// Nicht Esc schaltet ab, sondern der hängende Befehl
-				r.disableFastScan(lister, errTreeListHung)
+				// Nicht Esc schaltet ab, sondern der hängende Befehl (zählt
+				// als Fehlversuch, außer die Verbindung selbst antwortet nicht)
+				fail(errTreeListHung)
 				if !started.Load() {
 					// Schon das Öffnen des Kanals hängt: nichts zu trennen,
 					// die SFTP-Sitzung lebt (wie beim Zeitlimit oben)
 					return
 				}
+				probe.aborted.Store(true)
 				aborter.AbortTreeList()
 				r.logScan("find endete nach dem Abbruch nicht, Verbindung getrennt")
 			}
