@@ -10,8 +10,11 @@
 // hier das Paket "path" verwendet und NICHT "path/filepath" (das würde unter
 // Windows "\" einsetzen).
 //
+// Build 93: Listenfilter (all/entries, filemanager_filter.go), freier Platz
+// und automatisches Neueinlesen hängen als Felder am Fenster.
+//
 // @author Kurt Ingwer
-// @date   2026-11-30 12:47
+// @date   2026-12-02 19:15
 package main
 
 import (
@@ -20,7 +23,6 @@ import (
 	"path"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -107,6 +109,18 @@ type filePanel struct {
 	offset int
 	// Läuft gerade ein Verzeichniswechsel?
 	loading bool
+	// Alle Einträge des Verzeichnisses, ungefiltert und ohne Markierungen
+	// (Build 93); entries enthält davon nur die sichtbaren
+	all []fmEntry
+	// Listenfilter (Build 93, filemanager_filter.go): Eingabe für die
+	// Anzeige und übersetztes Muster (nil = kein Filter). Gilt bis zum
+	// Schließen des Datei-Managers, auch nach einem Verzeichniswechsel
+	filterText string
+	filter     *fmPattern
+	// Freier Platz (Build 93, filemanager_space.go)
+	space fmPanelSpace
+	// Automatisches Neueinlesen (Build 93, tui_filemanager_auto.go)
+	auto fmAutoState
 }
 
 // fmEnterAction beschreibt, was Enter auf einem Eintrag bewirkt.
@@ -220,30 +234,15 @@ func statSymlinkTargets(fsys remoteFS, dir string, entries []fmEntry, links []in
 
 // sortFMEntries sortiert wie der mc: ".." zuerst, dann Verzeichnisse (inkl.
 // Symlinks auf Verzeichnisse), dann Dateien - jeweils alphabetisch ohne
-// Beachtung der Groß-/Kleinschreibung.
+// Beachtung der Groß-/Kleinschreibung. Die Reihenfolge selbst steht in
+// fmEntryLess (filemanager_filter.go); die Cursorregel beim Neueinlesen
+// braucht sie auch.
 //
 // @param entries - Zu sortierende Einträge (wird verändert)
-// @date   2026-10-21 19:45
+// @date   2026-12-01 20:20
 func sortFMEntries(entries []fmEntry) {
-	rank := func(e fmEntry) int {
-		switch {
-		case e.parent:
-			return 0
-		case e.dir:
-			return 1
-		}
-		return 2
-	}
 	sort.SliceStable(entries, func(i, j int) bool {
-		ri, rj := rank(entries[i]), rank(entries[j])
-		if ri != rj {
-			return ri < rj
-		}
-		li, lj := strings.ToLower(entries[i].name), strings.ToLower(entries[j].name)
-		if li != lj {
-			return li < lj
-		}
-		return entries[i].name < entries[j].name
+		return fmEntryLess(entries[i], entries[j])
 	})
 }
 
@@ -299,20 +298,32 @@ func (p *filePanel) enterTarget() (fmEnterAction, string, string) {
 
 // applyListing übernimmt ein frisch gelesenes Verzeichnis und setzt den
 // Cursor auf den Eintrag focus (falls vorhanden, sonst an den Anfang).
+// Seit Build 93 gilt dabei der Listenfilter des Fensters: entries hält nur
+// die sichtbaren Einträge, all alle. Ein ausgeblendeter focus zählt als
+// nicht vorhanden; gesucht wird in der SICHTBAREN Liste, denn der Index gilt
+// für sie (Review 2026-12-02: vorher in der ungefilterten gesucht - unter
+// einem Filter stand der Cursor dann auf einem anderen Eintrag, F8 hätte
+// etwas anderes getroffen als gedacht). Wechselt das Verzeichnis, gilt der
+// freie Platz des alten nicht mehr. Der Versatz ist danach 0; wer dasselbe
+// Verzeichnis neu lädt, hält die Bildschirmzeile mit keepScreenRow.
 //
 // @param dir - Gelesenes Verzeichnis
 // @param entries - Einträge
 // @param focus - Name, auf den der Cursor soll ("" = Anfang)
-// @date   2026-10-21 19:45
+// @date   2026-12-02 19:15
 func (p *filePanel) applyListing(dir string, entries []fmEntry, focus string) {
+	if dir != p.path {
+		p.space.clear()
+	}
 	p.path = dir
-	p.entries = entries
+	p.all = entries
+	p.entries = p.visibleOf(entries)
 	p.cursor = 0
 	p.offset = 0
 	if focus == "" {
 		return
 	}
-	for i, e := range entries {
+	for i, e := range p.entries {
 		if e.name == focus && !e.parent {
 			p.cursor = i
 			return

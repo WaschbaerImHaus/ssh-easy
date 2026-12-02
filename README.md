@@ -182,12 +182,13 @@ Midnight-Commander-style file manager for working with two SSH hosts side by sid
 | `Tab` | Switch between left and right panel |
 | `Insert` | Mark / unmark the entry under the cursor and move down |
 | `*` | Invert the marking of all entries (files and directories) |
+| `+` / `-` | Select / deselect a group of files by pattern (e.g. `*.txt`; see *Filter and patterns*) |
 | `F3` | View the file under the cursor – viewer keys like in mc: `F1` help, `F2` wrap, `F4` hex/text, `F5` go to, `F6` regex search, `F7` search (`n` next), `F9` open with the default program, `F3`/`F10`/`q`/`Esc` close |
 | `F4` | Edit the file under the cursor – editor keys like mcedit: `F2` save, `F3` mark block, `F4` replace, `F5`/`F6`/`F8` copy/move/delete block, `F7` search, `F10`/`Esc` quit, `Ctrl+Y` delete line, `Ctrl+V` / `Shift+Insert` / `Ctrl+Insert` paste from the clipboard (text mode); binary files open as editable hex view |
 | `F5` | Copy the marked entries (or the entry under the cursor) to the other panel |
 | `F6` | Move the marked entries (or the entry under the cursor) to the other panel |
 | `F7` | Create a directory in the active panel |
-| `F9` | Open the menu (Left, File, Options, Right) – `←`/`→`/`↑`/`↓`, `Enter`, `Esc` |
+| `F9` | Open the menu (Left, File, Options, Right) – `←`/`→`/`↑`/`↓`, `Enter`, `Esc`; *Left*/*Right* contain *Filter …* |
 | `Ctrl+R` | Rescan the active panel |
 | `F8` | Delete the marked entries (or the entry under the cursor), directories with their contents – confirm with `j`/`y` |
 | `F10` / `q` | Close both connections and return to the list |
@@ -198,6 +199,35 @@ If you lack permission for a directory, you stay where you are and get a message
 Marked entries are highlighted; the panel's info line shows their number and the total
 size of the marked files. Marks belong to their panel and are cleared when you change
 the directory.
+
+**Filter and patterns (Build 93):** `F9` -> *Left* / *Right* -> *Filter …* shows only the files that match a
+pattern in that panel. Patterns are shell patterns (`*`, `?`, `[a-c]`), case-insensitive; separate several
+with `;` (`*.jpg;*.png`); a pattern without wildcards finds names that contain it (`invoice` finds
+`2026-invoice-03.pdf`). Directories and `..` always stay visible. An empty input with `Enter` removes the
+filter, `Esc` cancels, and an invalid pattern keeps the dialog open so you can correct it. While a filter
+is active the bottom border line of the panel shows `Filter: *.jpg (5/9)` (shown/all entries). The filter
+belongs to the panel until the file manager is closed; it is not saved. Hidden entries lose their mark, and
+`F3`–`F8` and `*` only ever act on visible entries.
+`+` selects and `-` deselects a group by the same kind of pattern (also in the *File* menu). Only **files**
+are marked; a pattern that ends in `/` (e.g. `src/`) marks directories only. `..` and hidden entries are
+never marked; without a hit the message *No matching entries* appears.
+
+**Free space (Build 93):** the right end of the bottom border line shows the free space of the file system
+of the current directory, like mc: `87G/196G (44%)` (free/total and the free share; space available to
+normal users, base 1024, rounded down). On servers it needs the SFTP extension `statvfs@openssh.com`
+(OpenSSH has it); without it nothing is shown. On the local PC the operating system is asked (Linux and
+Windows). It is read after every listing, in the background, and never delays the list. If the filter
+display and the free space do not both fit, the filter display wins.
+
+**Automatic re-reading (Build 93):** the panels re-read their directory by themselves, so new, changed
+and deleted files appear without `Ctrl+R`. The interval is 10 times the time the last reading needed, at
+least 5 s and at most 60 s; if one reading takes longer than 15 s, automatic re-reading stops for that
+directory until you re-read it by hand. It pauses while a dialog, menu, viewer or editor is open and
+while copying or deleting. It never reconnects and never asks for a password: if the connection is lost,
+you get the message once and the panel rests until `Ctrl+R`/`Enter`. The cursor stays on the same file in
+the same screen row; if the file is gone, it moves to the next entry in the sort order (or the last one),
+and marks stay with their names. The same rule applies to `Ctrl+R` and to the reload after `F4`–`F8`.
+Switch it in `F9` -> *Options* -> *Automatically reread* (on by default, saved, not part of the export).
 
 **Copying (`F5`)** copies into the current directory of the other panel – directories
 recursively, symlinks as symlinks, with permissions and modification time. After a
@@ -302,6 +332,7 @@ to the *New extension* field – only `a`–`z` and `0`–`9` are allowed, `Ente
 outside the safe list (programs, scripts, Office …) are allowed only after a strong security
 warning, and opening such a file asks once more. An empty list means `F9` opens nothing. All
 changes are saved immediately.
+*Automatically reread* switches the automatic re-reading (see above) on or off; `[x]` means on.
 
 ### Password prompt
 

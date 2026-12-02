@@ -4,10 +4,12 @@
 // Menü des aktiven Fensters, ←/→ wechseln das Menü, ↑/↓ den Eintrag,
 // Enter führt aus, Esc/F9/F10/q schließen. Es gibt nur Einträge, die
 // ssh-easy auch anbietet:
-//   - Links / Rechts: Neu einlesen (auch Strg+R)
+//   - Links / Rechts: Neu einlesen (auch Strg+R), Filter … (Build 93)
 //   - Datei: Ansicht, Bearbeiten, Kopieren, Verschieben, Verzeichnis
-//     anlegen, Löschen, Auswahl umkehren, Beenden (wirken wie ihre Tasten)
-//   - Optionen: Aussehen (Farbmodus) und Endungen für F9
+//     anlegen, Löschen, Gruppe auswählen (+), Gruppe abwählen (-),
+//     Auswahl umkehren, Beenden (wirken wie ihre Tasten)
+//   - Optionen: Aussehen (Farbmodus), Endungen für F9, Automatisch neu
+//     einlesen (Schalter, Build 93)
 //
 // Das mc-Menü "Befehl" entfällt, weil ssh-easy davon nichts anbietet.
 //
@@ -18,7 +20,7 @@
 // genügt nicht). Beim Öffnen einer solchen Datei fragt F9 noch einmal.
 //
 // @author Kurt Ingwer
-// @date   2026-10-31 07:01
+// @date   2026-12-01 20:20
 package main
 
 import (
@@ -48,6 +50,11 @@ const (
 	fmActExit
 	fmActAppearance
 	fmActOpenExt
+	// Build 93: Filter, Auswahl per Muster, Schalter Automatisch neu einlesen
+	fmActFilter
+	fmActSelectGroup
+	fmActUnselectGroup
+	fmActAutoRefresh
 )
 
 // fmMenuItem ist ein Menüeintrag; label "" = Trennlinie.
@@ -72,13 +79,16 @@ const fmExtMaxLength = 16
 // Verschieben.
 //
 // @return []fmMenu - Links, Datei, Optionen, Rechts (bzw. Fenster, Datei, Optionen)
-// @date   2026-10-31 02:06
+// @date   2026-12-01 20:50
 func (m AppModel) fmMenus() []fmMenu {
 	titles := strings.Split(m.tr(txtFMMenuBar), "|")
 	for len(titles) < 4 {
 		titles = append(titles, "")
 	}
-	panel := []fmMenuItem{{label: txtFMMenuRescan, key: m.tr(txtFMKeyCtrlR), action: fmActRescan}}
+	panel := []fmMenuItem{
+		{label: txtFMMenuRescan, key: m.tr(txtFMKeyCtrlR), action: fmActRescan},
+		{label: txtFMMenuFilter, action: fmActFilter},
+	}
 	file := []fmMenuItem{
 		{label: txtFMMenuView, key: "F3", action: fmActView},
 		{label: txtFMMenuEdit, key: "F4", action: fmActEdit},
@@ -92,12 +102,20 @@ func (m AppModel) fmMenus() []fmMenu {
 		fmMenuItem{label: txtFMMenuMkdir, key: "F7", action: fmActMkdir},
 		fmMenuItem{label: txtFMMenuDelete, key: "F8", action: fmActDelete},
 		fmMenuItem{},
+		fmMenuItem{label: txtFMMenuSelectGroup, key: "+", action: fmActSelectGroup},
+		fmMenuItem{label: txtFMMenuUnselectGroup, key: "-", action: fmActUnselectGroup},
 		fmMenuItem{label: txtFMMenuInvert, key: "*", action: fmActInvert},
 		fmMenuItem{},
 		fmMenuItem{label: txtFMMenuExit, key: "F10", action: fmActExit})
+	// Schalter: Zustand in der Tastenspalte ("[x]" an, "[ ]" aus)
+	autoState := "[x]"
+	if m.fm.autoRefreshOff {
+		autoState = "[ ]"
+	}
 	options := []fmMenuItem{
 		{label: txtFMMenuAppearance, action: fmActAppearance},
 		{label: txtFMMenuOpenExt, action: fmActOpenExt},
+		{label: txtFMMenuAutoRefresh, key: autoState, action: fmActAutoRefresh},
 	}
 	if m.fm.single {
 		return []fmMenu{
@@ -191,7 +209,7 @@ func nextMenuItem(items []fmMenuItem, from, dir int) int {
 // @param side - Seite des Menüs Links/Rechts (für Neu einlesen)
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folgekommando
-// @date   2026-10-22 07:50
+// @date   2026-12-01 20:50
 func (m AppModel) fmRunMenuAction(action fmMenuAction, side int) (tea.Model, tea.Cmd) {
 	switch action {
 	case fmActRescan:
@@ -217,35 +235,106 @@ func (m AppModel) fmRunMenuAction(action fmMenuAction, side int) (tea.Model, tea
 		m.fm.dialog = fmDialogTheme
 	case fmActOpenExt:
 		return m.fmOpenExtDialog()
+	case fmActFilter:
+		return m.fmOpenFilterDialog(side)
+	case fmActSelectGroup:
+		return m.fmOpenGroupDialog(true)
+	case fmActUnselectGroup:
+		return m.fmOpenGroupDialog(false)
+	case fmActAutoRefresh:
+		return m.fmToggleAutoRefresh()
 	}
 	return m, nil
 }
 
+// fmToggleAutoRefresh schaltet das automatische Neueinlesen um (Menü
+// Optionen, Build 93) und speichert den Schalter sofort. Einschalten
+// startet die Zeitgeber, Ausschalten macht sie ungültig (kein Tick mehr).
+// Scheitert das Speichern, gilt der Schalter trotzdem für diese Sitzung;
+// die Meldung nennt den Fehler.
+//
+// @return tea.Model - Aktualisiertes Modell
+// @return tea.Cmd - Start der Zeitgeber oder nil
+// @date   2026-12-01 20:20
+func (m AppModel) fmToggleAutoRefresh() (tea.Model, tea.Cmd) {
+	m.fm.autoRefreshOff = !m.fm.autoRefreshOff
+	var cmd tea.Cmd
+	m.fm.message = m.tr(txtFMAutoRefreshOn)
+	if m.fm.autoRefreshOff {
+		m.fmAutoStop()
+		m.fm.message = m.tr(txtFMAutoRefreshOff)
+	} else {
+		cmd = m.fmAutoArmCmd()
+	}
+	if err := m.persistFMAutoRefresh(); err != nil {
+		m.fm.message = fmt.Sprintf(m.tr(txtFMErrSaveSettings), sanitizeFileName(err.Error()))
+	}
+	return m, cmd
+}
+
+// persistFMAutoRefresh speichert den Schalter "Automatisch neu einlesen"
+// (nur dieses Feld, über updateConfig unter configUpdateMu).
+//
+// @return error - Fehler beim Laden/Speichern
+// @date   2026-12-01 20:20
+func (m *AppModel) persistFMAutoRefresh() error {
+	off := m.fm.autoRefreshOff
+	saved := false
+	err := updateConfig(m.configPath, func(cfg *AppConfig) bool {
+		if cfg.FileManagerAutoRefreshOff == off {
+			return false
+		}
+		cfg.FileManagerAutoRefreshOff = off
+		saved = true
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if saved {
+		m.configCache.Invalidate()
+	}
+	return nil
+}
+
 // fmRescan liest ein Fenster neu ein (Menü Neu einlesen, Strg+R); Cursor
-// und Markierungen bleiben erhalten.
+// und Markierungen bleiben erhalten. Seit Build 93 gilt dabei die
+// Cursorregel des automatischen Neueinlesens (applyRefresh, angewandt auf
+// den Zustand bei Ankunft des Ergebnisses): fmDirLoadedMsg.refresh.
 //
 // @param side - Seite
 // @return tea.Cmd - Hintergrundkommando (nil, wenn gerade geladen wird)
-// @date   2026-10-22 07:50
+// @date   2026-12-01 20:20
 func (m *AppModel) fmRescan(side int) tea.Cmd {
 	panel := m.fm.panels[side]
 	if panel.loading || panel.fs == nil {
 		return nil
 	}
 	focus, cursor := m.fmPanelFocus(side)
-	return m.fmReloadPanel(side, focus, cursor, m.fmRemainingMarks(side, nil))
+	read := m.fmReloadPanel(side, focus, cursor, m.fmRemainingMarks(side, nil))
+	return func() tea.Msg {
+		msg := read()
+		if loaded, ok := msg.(fmDirLoadedMsg); ok {
+			loaded.refresh = true
+			return loaded
+		}
+		return msg
+	}
 }
 
 // --- Einstellungen ---
 
 // applyFMSettings übernimmt die Datei-Manager-Einstellungen aus der
 // Konfiguration; ungültige Endungen führen zur Standardliste, eine leere
-// Liste bleibt leer (der Nutzer hat alle Endungen gelöscht).
+// Liste bleibt leer (der Nutzer hat alle Endungen gelöscht). Seit Build 93
+// auch der Schalter "Automatisch neu einlesen".
 //
 // @param cfg - Konfiguration
-// @date   2026-10-23 20:04
+// @date   2026-12-01 20:20
 func (m *AppModel) applyFMSettings(cfg *AppConfig) {
 	m.fm.theme = fmThemeIndex(cfg.FileManagerTheme)
+	// Build 93: fehlendes Feld (alte Konfiguration) = an
+	m.fm.autoRefreshOff = cfg.FileManagerAutoRefreshOff
 	m.fmOpenExtensions = nil
 	if cfg.FileManagerOpenExtensions != nil {
 		if list, bad := parseOpenExtensions(strings.Join(cfg.FileManagerOpenExtensions, " ")); bad == "" {

@@ -20,7 +20,7 @@
 // markiert; der Cursor bleibt an seiner Stelle.
 //
 // @author Kurt Ingwer
-// @date   2026-11-16 22:48
+// @date   2026-12-01 20:50
 package main
 
 import (
@@ -77,10 +77,10 @@ type fmMkdirDoneMsg struct {
 // @param fallback - Cursorposition, falls focus fehlt
 // @param marks - wieder zu markierende Namen (nil = keine)
 // @return tea.Cmd - Hintergrundkommando
-// @date   2026-11-13 09:08
+// @date   2026-12-01 20:50
 func (m *AppModel) fmReloadPanel(side int, focus string, fallback int, marks map[string]bool) tea.Cmd {
 	panel := &m.fm.panels[side]
-	panel.loading = true
+	panel.beginRead()
 	// Verbindet bei Bedarf neu (Verbindungsabriss, Build 90)
 	return m.fmReadPanelCmd(side, panel.path, focus, fallback, marks, "")
 }
@@ -195,13 +195,13 @@ func (m AppModel) handleFMMkdirKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // @param name - geprüfter Name
 // @return tea.Model - Modell ohne Dialog
 // @return tea.Cmd - Hintergrundkommando
-// @date   2026-10-22 05:17
+// @date   2026-12-01 20:50
 func (m AppModel) fmStartMkdir(name string) (tea.Model, tea.Cmd) {
 	m.fm.dialog = fmDialogNone
 	m.fm.message = ""
 	side := m.fm.active
 	panel := &m.fm.panels[side]
-	panel.loading = true
+	panel.beginRead()
 	fsys, session := panel.fs, m.fm.session
 	p := path.Join(panel.path, name)
 	return m, func() tea.Msg {

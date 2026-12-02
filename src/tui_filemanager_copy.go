@@ -15,7 +15,7 @@
 // der Antwort, weil die Kopie bis dahin ruht.
 //
 // @author Kurt Ingwer
-// @date   2026-11-15 15:03
+// @date   2026-12-01 20:50
 package main
 
 import (
@@ -60,6 +60,13 @@ const (
 	// fmDialogReconnect - Passwort für das Neu-Verbinden nach einem
 	// Verbindungsabriss (tui_filemanager_reconnect.go)
 	fmDialogReconnect
+	// fmDialogFilter - Listenfilter eines Fensters (Build 93,
+	// tui_filemanager_filter.go)
+	fmDialogFilter
+	// fmDialogSelectGroup / fmDialogUnselectGroup - Auswahl per Muster
+	// ("+" / "-", Build 93)
+	fmDialogSelectGroup
+	fmDialogUnselectGroup
 )
 
 // Höchstbreite der Dialoge in Zeichen
@@ -344,7 +351,7 @@ func (m AppModel) fmDescribeFailure(f copyFailure) string {
 // @param msg - Tastendruck
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folgekommando
-// @date   2026-11-13 09:08
+// @date   2026-12-01 20:50
 func (m AppModel) handleFMDialogKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	switch m.fm.dialog {
@@ -352,6 +359,8 @@ func (m AppModel) handleFMDialogKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleFMMkdirKeys(msg)
 	case fmDialogReconnect:
 		return m.handleFMReconnectKeys(msg)
+	case fmDialogFilter, fmDialogSelectGroup, fmDialogUnselectGroup:
+		return m.handleFMPatternKeys(msg)
 	case fmDialogDeleteConfirm, fmDialogDeleting:
 		return m.handleFMDeleteKeys(key)
 	case fmDialogTheme, fmDialogExtensions, fmDialogExtRisk, fmDialogExtDelete:
@@ -401,7 +410,7 @@ func (m AppModel) handleFMDialogKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // @return string - Titel
 // @return []string - Inhalt (je Zeile höchstens inner breit)
 // @return string - Tastenhilfe (wird umbrochen)
-// @date   2026-11-13 09:08
+// @date   2026-12-01 20:50
 func (m AppModel) fmDialogLines(inner int) (string, []string, string) {
 	c := m.fm.copy
 	title, confirmOne, confirmMany, confirmHelp := txtFMCopyTitle, txtFMCopyConfirmOne, txtFMCopyConfirmMany, txtFMConfirmHelp
@@ -415,6 +424,8 @@ func (m AppModel) fmDialogLines(inner int) (string, []string, string) {
 		return m.fmOptionDialogLines(inner)
 	case fmDialogReconnect:
 		return m.fmReconnectDialogLines(inner)
+	case fmDialogFilter, fmDialogSelectGroup, fmDialogUnselectGroup:
+		return m.fmPatternDialogLines(inner)
 	case fmDialogCopyConfirm:
 		target := m.fm.panels[1-c.source].title()
 		text := fmt.Sprintf(m.tr(confirmMany), len(c.names), target)

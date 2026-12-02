@@ -525,7 +525,7 @@ func (m AppModel) Init() tea.Cmd {
 // @param msg - Eingehende Nachricht
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folge-Kommando
-// @date   2026-10-28 13:17
+// @date   2026-12-01 20:26
 func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
@@ -577,6 +577,11 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case fmKeyDeployedMsg:
 		return m.handleFMKeyDeployed(msg)
+
+	case fmAsyncMsg:
+		// Hintergrundnachrichten des Datei-Managers ab Build 93
+		// (automatisches Neueinlesen, freier Platz): wenden sich selbst an
+		return msg.applyFM(m)
 
 	case terminalDoneMsg:
 		// Alt+F4 in der SSH-Session: gesamtes Programm sauber beenden (wie PuTTY)

@@ -27,14 +27,19 @@
 //   - Host-Key geändert oder Netzwerkfehler: nur eine Meldung; das nächste
 //     Strg+R versucht es erneut.
 //
+// Build 93: Das automatische Neueinlesen (tui_filemanager_auto.go) nutzt
+// fmReadPanelCmd NICHT - es verbindet nie neu und öffnet keinen
+// Passwortdialog.
+//
 // @author Kurt Ingwer
-// @date   2026-11-16 19:09
+// @date   2026-12-02 19:15
 package main
 
 import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -42,7 +47,9 @@ import (
 
 // fmReadPanelCmd liest ein Verzeichnis für ein Fenster im Hintergrund und
 // verbindet dabei bei Bedarf neu (siehe Dateikopf). Mit Passwort wird in
-// jedem Fall neu verbunden (Antwort auf den Passwort-Dialog).
+// jedem Fall neu verbunden (Antwort auf den Passwort-Dialog). Seit
+// Build 93 misst es die Dauer des Lesens (fmDirLoadedMsg.elapsed) für das
+// automatische Neueinlesen.
 //
 // @param side - Seite (0 links, 1 rechts)
 // @param dir - zu lesendes Verzeichnis
@@ -51,7 +58,7 @@ import (
 // @param marks - Namen, die danach wieder markiert werden
 // @param password - Passwort für das Neu-Verbinden ("" = Auto-Auth)
 // @return tea.Cmd - Kommando, das fmDirLoadedMsg liefert
-// @date   2026-11-16 19:09
+// @date   2026-12-01 20:50
 func (m AppModel) fmReadPanelCmd(side int, dir, focus string, fallback int, marks map[string]bool, password string) tea.Cmd {
 	panel := m.fm.panels[side]
 	fsys, conn, connect, session := panel.fs, panel.conn, m.fmConnect, m.fm.session
@@ -81,13 +88,17 @@ func (m AppModel) fmReadPanelCmd(side int, dir, focus string, fallback int, mark
 				return msg
 			}
 		}
+		start := time.Now()
 		msg.entries, msg.err = readPanelDir(fsys, dir)
+		msg.elapsed = time.Since(start)
 		// fsLostAfter statt fsConnectionLost: das Flag setzt die Überwachung
 		// erst kurz nach dem Fehler (sonst verband erst das zweite Strg+R neu)
 		if msg.err != nil && !tried && fsLostAfter(fsys, msg.err) {
 			// Beim Lesen abgerissen: einmal neu verbinden und erneut lesen
 			if reconnect() {
+				start = time.Now()
 				msg.entries, msg.err = readPanelDir(fsys, dir)
+				msg.elapsed = time.Since(start)
 			}
 		}
 		return msg
@@ -95,16 +106,19 @@ func (m AppModel) fmReadPanelCmd(side int, dir, focus string, fallback int, mark
 }
 
 // fmAdoptReconnect übernimmt nach erfolgreichem Neu-Verbinden die neue
-// Verbindung ins Fenster und schließt die alte (tote).
+// Verbindung ins Fenster und schließt die alte (tote). Die Platzanzeige
+// gehört zur alten Verbindung: Wert verwerfen, laufende Abfrage freigeben
+// (Build 93) - handleFMDirLoaded fragt danach an der neuen neu.
 //
 // @param msg - Ergebnis mit newFS
-// @date   2026-11-13 09:08
+// @date   2026-12-02 19:15
 func (m *AppModel) fmAdoptReconnect(msg fmDirLoadedMsg) {
 	panel := &m.fm.panels[msg.side]
 	if panel.fs != nil && panel.fs != msg.newFS {
 		panel.fs.Close()
 	}
 	panel.fs = msg.newFS
+	panel.space.newConnection()
 	m.fm.message = fmt.Sprintf(m.tr(txtFMReconnected), sanitizeFileName(panel.conn.Name))
 }
 
@@ -161,7 +175,7 @@ func (m AppModel) fmReconnectFailed(msg fmDirLoadedMsg) (tea.Model, tea.Cmd) {
 // @param msg - Tastendruck
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Neu-Verbinden oder Eingabe-Kommando
-// @date   2026-11-13 09:08
+// @date   2026-12-01 20:50
 func (m AppModel) handleFMReconnectKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -179,7 +193,7 @@ func (m AppModel) handleFMReconnectKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.fm.passwordInput.SetValue("")
 		m.fm.dialog = fmDialogNone
 		m.fm.message = ""
-		panel.loading = true
+		panel.beginRead()
 		focus, cursor := m.fmPanelFocus(side)
 		return m, m.fmReadPanelCmd(side, panel.path, focus, cursor, m.fmRemainingMarks(side, nil), password)
 	}

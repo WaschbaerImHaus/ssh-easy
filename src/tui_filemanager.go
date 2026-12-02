@@ -41,8 +41,14 @@
 // zuletzt gewählten Seite (FileManagerLastLeft/-Right), und der Abschluss
 // der Wahl speichert sie. Abbruch mit q/Esc speichert nichts.
 //
+// Build 93 (Nutzerwunsch 2026-11-30): freier Platz und Listenfilter in der
+// untersten Rahmenzeile (tui_filemanager_filter.go), Auswahl per Muster
+// mit "+"/"-", automatisches Neueinlesen (tui_filemanager_auto.go). Strg+R
+// hält wie das automatische Neueinlesen Cursor und Bildschirmzeile
+// (applyRefresh, filemanager_filter.go).
+//
 // @author Kurt Ingwer
-// @date   2026-11-13 09:08
+// @date   2026-12-01 20:50
 package main
 
 import (
@@ -153,6 +159,16 @@ type fileManager struct {
 	editing bool
 	edit    fmEditor
 	editSeq int
+	// Mustereingabe (Build 93) für Filter (F9 Links/Rechts) und Auswahl
+	// per Muster (+/-): Feld, Seite des Filters, zuletzt benutztes
+	// Auswahlmuster (Vorbelegung, anfangs "*")
+	patternInput  textinput.Model
+	patternSide   int
+	selectPattern string
+	// Automatisches Neueinlesen ausgeschaltet (Build 93; Schalter im Menü
+	// Optionen, AppConfig.FileManagerAutoRefreshOff; bleibt über Sitzungen
+	// erhalten wie der Farbmodus)
+	autoRefreshOff bool
 }
 
 // fmConnectedMsg meldet das Ergebnis eines Verbindungsaufbaus.
@@ -170,6 +186,8 @@ type fmConnectedMsg struct {
 	err error
 	// War es ein Versuch mit Passwort?
 	withPassword bool
+	// Dauer des Lesens des Startverzeichnisses (automatisches Neueinlesen)
+	elapsed time.Duration
 }
 
 // fmDirLoadedMsg meldet das Ergebnis eines Verzeichniswechsels.
@@ -190,6 +208,11 @@ type fmDirLoadedMsg struct {
 	reconnectErr error
 	// Wurde mit Passwort neu verbunden?
 	withPassword bool
+	// Dauer des Lesens (ReadDir + Symlink-Prüfung, Build 93)
+	elapsed time.Duration
+	// Neu einlesen desselben Verzeichnisses (Strg+R, Menü): Cursorregel
+	// applyRefresh statt focus/fallback (Build 93)
+	refresh bool
 }
 
 // openFileManager startet den Datei-Manager mit der Auswahl der linken
@@ -200,9 +223,9 @@ type fmDirLoadedMsg struct {
 //
 // @return tea.Model - Modell in ViewFMPick
 // @return tea.Cmd - kein Folgekommando
-// @date   2026-10-31 02:06
+// @date   2026-12-01 20:50
 func (m AppModel) openFileManager() (tea.Model, tea.Cmd) {
-	m.fm = fileManager{session: m.fm.session + 1, theme: m.fm.theme}
+	m.fm = fileManager{session: m.fm.session + 1, theme: m.fm.theme, autoRefreshOff: m.fm.autoRefreshOff}
 	m.state = ViewFMPick
 	m.errorMsg = ""
 	m.successMsg = ""
@@ -218,7 +241,7 @@ func (m AppModel) openFileManager() (tea.Model, tea.Cmd) {
 // in der Liste: Erfolg in successMsg, Fehler in errorMsg.
 //
 // @return AppModel - Modell in ViewList
-// @date   2026-10-31 02:06
+// @date   2026-12-01 20:50
 func (m AppModel) closeFileManager() AppModel {
 	for i := range m.fm.panels {
 		if m.fm.panels[i].fs != nil {
@@ -237,7 +260,7 @@ func (m AppModel) closeFileManager() AppModel {
 	}
 	m.successMsg = joinFMNotice(m.successMsg, m.fm.keyNoticeOK)
 	m.errorMsg = joinFMNotice(m.errorMsg, m.fm.keyNoticeErr)
-	m.fm = fileManager{session: m.fm.session + 1, theme: m.fm.theme}
+	m.fm = fileManager{session: m.fm.session + 1, theme: m.fm.theme, autoRefreshOff: m.fm.autoRefreshOff}
 	m.state = ViewList
 	m.clampListCursor()
 	return m
@@ -510,7 +533,7 @@ func (m AppModel) handleFMPickKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // @param password - Passwort oder leer für Auto-Auth
 // @return tea.Model - Modell in ViewFMConnecting
 // @return tea.Cmd - Hintergrundkommando
-// @date   2026-10-23 19:37
+// @date   2026-12-01 20:50
 func (m AppModel) startFMConnect(side int, password string) (tea.Model, tea.Cmd) {
 	m.state = ViewFMConnecting
 	m.fm.connectSide = side
@@ -534,9 +557,11 @@ func (m AppModel) startFMConnect(side int, password string) (tea.Model, tea.Cmd)
 		// Zuletzt geöffnetes Verzeichnis dieser Verbindung; gibt es das
 		// nicht mehr (oder ist es nicht lesbar), geht es im Home los
 		if validRememberedPath(remembered) {
+			start := time.Now()
 			if entries, err := readPanelDir(fsys, remembered); err == nil {
 				result.home = remembered
 				result.entries = entries
+				result.elapsed = time.Since(start)
 				return result
 			}
 		}
@@ -544,7 +569,9 @@ func (m AppModel) startFMConnect(side int, password string) (tea.Model, tea.Cmd)
 		if home, err := fsys.Getwd(); err == nil && home != "" {
 			result.home = home
 		}
+		start := time.Now()
 		result.entries, result.listErr = readPanelDir(fsys, result.home)
+		result.elapsed = time.Since(start)
 		return result
 	}
 }
@@ -565,7 +592,7 @@ func (m AppModel) startFMConnect(side int, password string) (tea.Model, tea.Cmd)
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folgekommando (rechte Seite verbinden, Cursor-Blinken,
 // Schlüsselvergabe)
-// @date   2026-11-07 11:51
+// @date   2026-12-01 20:50
 func (m AppModel) handleFMConnected(msg fmConnectedMsg) (tea.Model, tea.Cmd) {
 	// Veraltetes Ergebnis (Nutzer hat inzwischen abgebrochen): aufräumen
 	if msg.session != m.fm.session || m.state != ViewFMConnecting {
@@ -625,6 +652,7 @@ func (m AppModel) handleFMConnected(msg fmConnectedMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	panel.applyListing(msg.home, entries, "")
+	panel.noteManualRead(msg.elapsed)
 	if msg.listErr == nil {
 		m.rememberFMPath(msg.side)
 	}
@@ -650,7 +678,9 @@ func (m AppModel) handleFMConnected(msg fmConnectedMsg) (tea.Model, tea.Cmd) {
 	// Unterwegs eingetroffene Meldung der Schlüsselvergabe zeigen
 	m.fm.message = joinFMNotice(m.fm.message, m.fm.keyNotice)
 	m.fm.keyNotice, m.fm.keyNoticeOK, m.fm.keyNoticeErr = "", "", ""
-	return m, deployCmd
+	// Build 93: freier Platz beider Fenster, automatisches Neueinlesen starten
+	spaceLeft, spaceRight := m.fmSpaceCmd(0), m.fmSpaceCmd(1)
+	return m, tea.Batch(deployCmd, spaceLeft, spaceRight, m.fmAutoArmCmd())
 }
 
 // fmLastPathKey liefert den Schlüssel einer Verbindung für die gemerkten
@@ -827,7 +857,7 @@ func (m AppModel) fmScreenSize() (int, int) {
 // @param msg - Tastendruck
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folgekommando (Verzeichnis lesen)
-// @date   2026-10-26 21:04
+// @date   2026-12-01 20:50
 func (m AppModel) handleFileManagerKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Betrachter bzw. offener Dialog bekommt alle Tasten (F10 schließt
 	// dann nur den Betrachter bzw. ruht im Dialog)
@@ -880,8 +910,11 @@ func (m AppModel) handleFileManagerKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		return m.fmEnter()
 	case "*":
-		// Markierung aller Einträge umkehren (wie im mc)
+		// Markierung aller sichtbaren Einträge umkehren (wie im mc)
 		panel.invertMarks()
+	case "+", "-":
+		// Gruppe per Muster markieren bzw. abwählen (Build 93)
+		return m.fmOpenGroupDialog(msg.String() == "+")
 	case "f3":
 		return m.fmOpenViewer()
 	case "f4":
@@ -916,7 +949,7 @@ func (m AppModel) handleFileManagerKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 //
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Hintergrundkommando oder nil
-// @date   2026-11-13 09:08
+// @date   2026-12-01 20:50
 func (m AppModel) fmEnter() (tea.Model, tea.Cmd) {
 	side := m.fm.active
 	panel := &m.fm.panels[side]
@@ -930,7 +963,7 @@ func (m AppModel) fmEnter() (tea.Model, tea.Cmd) {
 		m.fm.message = fmt.Sprintf(m.tr(txtFMErrSymlink), sanitizeFileName(entry.name))
 		return m, nil
 	case fmEnterChangeDir:
-		panel.loading = true
+		panel.beginRead()
 		// Verbindet bei Bedarf neu (Verbindungsabriss, Build 90)
 		return m, m.fmReadPanelCmd(side, target, focus, 0, nil, "")
 	}
@@ -938,8 +971,14 @@ func (m AppModel) fmEnter() (tea.Model, tea.Cmd) {
 }
 
 // handleFMDirLoaded übernimmt ein gelesenes Verzeichnis und merkt es sich
-// für die Verbindung. Bei einem Fehler (z. B. fehlende Rechte) bleibt das
-// Fenster im bisherigen Verzeichnis. Wurde unterwegs neu verbunden, kommt
+// für die Verbindung. Seit Build 93: Strg+R/Menü (msg.refresh) behält
+// Cursor und Bildschirmzeile nach der Cursorregel (applyRefresh); jedes
+// Einlesen von Hand schaltet das automatische Neueinlesen für das
+// Verzeichnis wieder ein und fragt den freien Platz ab. Lädt es dasselbe
+// Verzeichnis mit Fokus-Namen neu (F4 speichern, F5-F8, Neuverbinden),
+// bleibt der Cursor in seiner Bildschirmzeile (keepScreenRow). Bei einem
+// Fehler (z. B. fehlende Rechte) bleibt das Fenster im bisherigen
+// Verzeichnis. Wurde unterwegs neu verbunden, kommt
 // die neue Verbindung ins Fenster; ein gescheitertes Neu-Verbinden meldet
 // fmReconnectFailed (ggf. Passwort-Dialog). Eine veraltete neue Verbindung
 // (Datei-Manager inzwischen geschlossen) wird geschlossen.
@@ -947,7 +986,7 @@ func (m AppModel) fmEnter() (tea.Model, tea.Cmd) {
 // @param msg - Ergebnis
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - kein Folgekommando bzw. Cursor-Blinken des Dialogs
-// @date   2026-11-13 09:08
+// @date   2026-12-02 19:15
 func (m AppModel) handleFMDirLoaded(msg fmDirLoadedMsg) (tea.Model, tea.Cmd) {
 	if msg.session != m.fm.session || m.state != ViewFileManager {
 		if msg.newFS != nil {
@@ -961,6 +1000,9 @@ func (m AppModel) handleFMDirLoaded(msg fmDirLoadedMsg) (tea.Model, tea.Cmd) {
 		m.fmAdoptReconnect(msg)
 	}
 	if msg.reconnectErr != nil {
+		// Automatisches Neueinlesen ruht, bis wieder von Hand gelesen wird
+		// (sonst meldete es den Abriss gleich noch einmal)
+		panel.auto.off = true
 		return m.fmReconnectFailed(msg)
 	}
 	if msg.err != nil {
@@ -972,6 +1014,19 @@ func (m AppModel) handleFMDirLoaded(msg fmDirLoadedMsg) (tea.Model, tea.Cmd) {
 		m.fm.message = dirErr
 		return m, nil
 	}
+	panel.noteManualRead(msg.elapsed)
+	if msg.refresh && msg.path == panel.path {
+		// Strg+R bzw. Menü: Cursorregel wie beim automatischen Neueinlesen
+		// (Name und Bildschirmzeile halten, sonst der nächste Eintrag)
+		panel.applyRefresh(msg.entries, m.fmVisibleRows())
+		m.rememberFMPath(msg.side)
+		return m, m.fmSpaceCmd(msg.side)
+	}
+	// Dasselbe Verzeichnis (F4 speichern, F5, F6, F7, F8, Neuverbinden):
+	// Bildschirmzeile des Cursors halten; Verzeichniswechsel wie bisher
+	rows := m.fmVisibleRows()
+	sameDir := msg.path == panel.path
+	row := panel.screenRow(rows)
 	panel.applyListing(msg.path, msg.entries, msg.focus)
 	m.rememberFMPath(msg.side)
 	if msg.focus != "" {
@@ -985,8 +1040,12 @@ func (m AppModel) handleFMDirLoaded(msg fmDirLoadedMsg) (tea.Model, tea.Cmd) {
 			panel.entries[i].marked = true
 		}
 	}
-	panel.offset = scrollOffset(len(panel.entries), panel.cursor, panel.offset, m.fmVisibleRows())
-	return m, nil
+	if sameDir {
+		panel.keepScreenRow(row, rows)
+	} else {
+		panel.offset = scrollOffset(len(panel.entries), panel.cursor, panel.offset, rows)
+	}
+	return m, m.fmSpaceCmd(msg.side)
 }
 
 // --- Darstellung ---
@@ -1174,7 +1233,7 @@ func renderKeyBar(st fmStyles, width int, labels []string) string {
 // @param width - Breite des Fensters
 // @param height - Höhe des Fensters
 // @return []string - Zeilen
-// @date   2026-10-21 20:10
+// @date   2026-12-01 20:50
 func (m AppModel) renderFMPanel(side int, st fmStyles, width, height int) []string {
 	panel := m.fm.panels[side]
 	active := side == m.fm.active
@@ -1234,7 +1293,7 @@ func (m AppModel) renderFMPanel(side int, st fmStyles, width, height int) []stri
 		info = st.panel.Render(fitWidth(sanitizeFileName(entry.name), inner))
 	}
 	lines = append(lines, st.frame.Render("│")+info+st.frame.Render("│"))
-	lines = append(lines, st.frame.Render("└"+strings.Repeat("─", inner)+"┘"))
+	lines = append(lines, m.renderFMBottomBorder(panel, st, inner))
 
 	// Auf die Fensterhöhe bringen (sehr kleine Terminals)
 	if len(lines) > height {

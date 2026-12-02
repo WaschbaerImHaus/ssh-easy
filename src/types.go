@@ -136,6 +136,14 @@ type AppConfig struct {
 	// rememberLocalPC oder rememberNone für den Ein-Fenster-Modus; leer = keine).
 	// Nur bei RememberSelection. Nicht im Export.
 	FileManagerLastRight string `json:"file_manager_last_right,omitempty"`
+	// Datei-Manager: FileManagerAutoRefreshOff schaltet das automatische
+	// Neueinlesen der Dateifenster aus (Build 93; Standard false = an).
+	// Gespeichert als Negation, damit fehlende Felder alter Konfigurationen
+	// "an" bedeuten. Gehört zu diesem Rechner: nicht im Export.
+	//
+	// @date   2026-12-01 20:20
+	// @author Kurt Ingwer
+	FileManagerAutoRefreshOff bool `json:"file_manager_auto_refresh_off,omitempty"`
 	// Liste aller gespeicherten Verbindungen
 	Connections []Connection `json:"connections"`
 }

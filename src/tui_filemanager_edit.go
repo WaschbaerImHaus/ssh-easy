@@ -25,7 +25,7 @@
 // selbst bleibt Byte für Byte unverändert, solange man sie nicht ändert.
 //
 // @author Kurt Ingwer
-// @date   2026-11-07 11:51
+// @date   2026-12-01 20:50
 package main
 
 import (
@@ -275,7 +275,7 @@ func (m AppModel) handleFMEditLoaded(msg fmEditLoadedMsg) (tea.Model, tea.Cmd) {
 // closeFMEditor schließt den Editor; wurde gespeichert, wird das Fenster
 // neu eingelesen (Größe/Zeit aktuell).
 //
-// @date   2026-10-22 00:52
+// @date   2026-12-01 20:50
 func (m AppModel) closeFMEditor() (tea.Model, tea.Cmd) {
 	saved := m.fm.edit.savedOnce
 	m.fm.editing = false
@@ -289,11 +289,12 @@ func (m AppModel) closeFMEditor() (tea.Model, tea.Cmd) {
 	if entry, ok := panel.current(); ok && !entry.parent {
 		focus = entry.name
 	}
-	panel.loading = true
+	panel.beginRead()
 	fsys, dir, session := panel.fs, panel.path, m.fm.session
 	return m, func() tea.Msg {
+		start := time.Now()
 		entries, err := readPanelDir(fsys, dir)
-		return fmDirLoadedMsg{session: session, side: side, path: dir, entries: entries, focus: focus, err: err}
+		return fmDirLoadedMsg{session: session, side: side, path: dir, entries: entries, focus: focus, err: err, elapsed: time.Since(start)}
 	}
 }
 

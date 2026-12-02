@@ -17,7 +17,7 @@
 // Lebendprüfung per Keepalive (checkConnectionAlive).
 //
 // @author Kurt Ingwer
-// @date   2026-11-16 19:09
+// @date   2026-12-01 20:50
 package main
 
 import (
@@ -82,6 +82,9 @@ type sftpFS struct {
 	// Ergebnis der einmaligen Prüfung auf GNU coreutils für gebündelte
 	// Exec-Befehle (rm, mkdir; bulkAvailable, filemanager_exec.go)
 	bulk bulkProbe
+	// Platzanzeige für diese Verbindung abgeschaltet? (Build 93,
+	// filemanager_space.go)
+	space sftpSpaceState
 }
 
 // scanFailureBudget liefert das Budget der Fehlversuche (legt es beim

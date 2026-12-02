@@ -172,12 +172,13 @@ nebeneinander zu arbeiten – oder mit einem:
 | `Tab` | Zwischen linkem und rechtem Fenster wechseln |
 | `Einfg` | Eintrag unter dem Cursor markieren/entmarkieren und eine Zeile weiter |
 | `*` | Markierung aller Einträge (Dateien und Verzeichnisse) umkehren |
+| `+` / `-` | Gruppe von Dateien per Muster auswählen / abwählen (z. B. `*.txt`; siehe *Filter und Muster*) |
 | `F3` | Datei unter dem Cursor ansehen – Tasten wie im mc-Betrachter: `F1` Hilfe, `F2` Umbruch, `F4` Hex/Text, `F5` Gehe zu, `F6` Suche mit regulärem Ausdruck, `F7` Suchen (`n` weiter), `F9` mit dem Standardprogramm öffnen, `F3`/`F10`/`q`/`Esc` schließen |
 | `F4` | Datei unter dem Cursor bearbeiten – Tasten wie im mcedit: `F2` speichern, `F3` Block markieren, `F4` ersetzen, `F5`/`F6`/`F8` Block kopieren/verschieben/löschen, `F7` suchen, `F10`/`Esc` beenden, `Strg+Y` Zeile löschen, `Strg+V` / `Shift+Einfg` / `Strg+Einfg` aus der Zwischenablage einfügen (Textmodus); Binärdateien als bearbeitbare Hex-Ansicht |
 | `F5` | Markierte Einträge (bzw. den unter dem Cursor) ins andere Fenster kopieren |
 | `F6` | Markierte Einträge (bzw. den unter dem Cursor) ins andere Fenster verschieben |
 | `F7` | Verzeichnis im aktiven Fenster anlegen |
-| `F9` | Menü öffnen (Links, Datei, Optionen, Rechts) – `←`/`→`/`↑`/`↓`, `Enter`, `Esc` |
+| `F9` | Menü öffnen (Links, Datei, Optionen, Rechts) – `←`/`→`/`↑`/`↓`, `Enter`, `Esc`; *Links*/*Rechts* enthalten *Filter …* |
 | `Strg+R` | Aktives Fenster neu einlesen |
 | `F8` | Markierte Einträge (bzw. den unter dem Cursor) löschen, Verzeichnisse samt Inhalt – mit `j`/`y` bestätigen |
 | `F10` / `q` | Beide Verbindungen schließen, zurück zur Liste |
@@ -189,6 +190,37 @@ bisherigen und bekommt eine Meldung.
 Markierte Einträge werden hervorgehoben; die Infozeile des Fensters zeigt ihre Anzahl und
 die Gesamtgröße der markierten Dateien. Markierungen gehören zu ihrem Fenster und
 verfallen beim Verzeichniswechsel.
+
+**Filter und Muster (Build 93):** `F9` -> *Links* / *Rechts* -> *Filter …* zeigt in diesem Fenster nur die Dateien,
+die zu einem Muster passen. Muster sind Shell-Muster (`*`, `?`, `[a-c]`), ohne Beachtung der
+Groß-/Kleinschreibung; mehrere trennst du mit `;` (`*.jpg;*.png`); ein Muster ohne Joker findet Namen, die es
+enthalten (`rechnung` findet `2026-rechnung-03.pdf`). Verzeichnisse und `..` bleiben immer sichtbar. Leere
+Eingabe mit `Enter` hebt den Filter auf, `Esc` bricht ab, und ein ungültiges Muster lässt den Dialog zum
+Korrigieren offen. Solange ein Filter aktiv ist, zeigt die unterste Rahmenzeile des Fensters
+`Filter: *.jpg (5/9)` (sichtbare/alle Einträge). Der Filter gehört zum Fenster, bis der Datei-Manager
+geschlossen wird; er wird nicht gespeichert. Ausgeblendete Einträge verlieren ihre Markierung, und `F3`–`F8` sowie
+`*` wirken nur auf sichtbare Einträge.
+`+` wählt und `-` wählt eine Gruppe mit demselben Mustertyp ab (auch im Menü *Datei*). Markiert werden nur
+**Dateien**; ein Muster mit `/` am Ende (z. B. `src/`) markiert nur Verzeichnisse. `..` und Ausgeblendetes
+werden nie markiert; ohne Treffer erscheint *Keine passenden Einträge*.
+
+**Freier Platz (Build 93):** Am rechten Ende der untersten Rahmenzeile steht der freie Platz des Dateisystems
+des aktuellen Verzeichnisses wie im mc: `87G/196G (44%)` (frei/gesamt und Anteil frei; für normale Benutzer
+verfügbarer Platz, Basis 1024, abgerundet). Auf Servern braucht das die SFTP-Erweiterung
+`statvfs@openssh.com` (OpenSSH hat sie); ohne sie wird nichts angezeigt. Auf dem lokalen PC fragt
+ssh-easy das Betriebssystem (Linux und Windows). Gelesen wird nach jedem Einlesen im Hintergrund; die Liste
+wartet nie darauf. Passen Filteranzeige und freier Platz nicht beide in die Zeile, gewinnt die Filteranzeige.
+
+**Automatisches Neueinlesen (Build 93):** Die Fenster lesen ihr Verzeichnis selbstständig neu ein, damit neue,
+geänderte und gelöschte Dateien ohne `Strg+R` erscheinen. Das Intervall ist das Zehnfache der Lesedauer
+des letzten Einlesens, mindestens 5 s und höchstens 60 s; dauert ein Einlesen länger als 15 s, ruht das
+automatische Neueinlesen für dieses Verzeichnis, bis du es von Hand einliest. Es pausiert, solange ein
+Dialog, Menü, Betrachter oder Editor offen ist und während Kopieren oder Löschen. Es verbindet nie neu und
+fragt nie nach einem Passwort: Reißt die Verbindung ab, kommt die Meldung einmal, und das Fenster ruht bis
+`Strg+R`/`Enter`. Der Cursor bleibt auf derselben Datei in derselben Bildschirmzeile; fehlt die Datei,
+springt er auf den nächsten Eintrag der Sortierung (sonst den letzten), und Markierungen bleiben bei ihren
+Namen. Dieselbe Regel gilt für `Strg+R` und für das Neuladen nach `F4`–`F8`.
+Umschalten: `F9` -> *Optionen* -> *Automatisch neu einlesen* (Standard an, gespeichert, nicht im Export).
 
 **Kopieren (`F5`)** kopiert ins aktuelle Verzeichnis des anderen Fensters – Verzeichnisse
 rekursiv, Symlinks als Symlink, mit Rechten und Änderungszeit. Nach einer Bestätigung
@@ -299,6 +331,7 @@ hinzu. Typen außerhalb der sicheren Liste (Programme, Skripte, Office …) werd
 deutlichen Sicherheitshinweis übernommen, und beim Öffnen einer solchen Datei fragt ssh-easy
 noch einmal nach. Eine leere Liste bedeutet: `F9` öffnet nichts. Alle Änderungen werden sofort
 gespeichert.
+*Automatisch neu einlesen* schaltet das automatische Neueinlesen (siehe oben) ein oder aus; `[x]` heißt an.
 
 ### Passwortabfrage
 
