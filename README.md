@@ -279,7 +279,14 @@ exactly **one** key (the key file ssh-easy itself used to log in to server 2), u
 and never any other key. Passwords and key files are never copied to server 1. Server 1 only gets the
 host key of server 2 from your `known_hosts` and checks it strictly.
 
-*Risk (shown before EVERY start, nothing is stored):* during the transfer, **root or programs of your own
+*Threshold (Build 95):* the direct route between two different accounts is offered only for jobs of **10,000 files or
+more, or 1 GiB or more** (both limits inclusive). Smaller jobs run at once over this PC without any window, without a
+pre-check, without a command on server 1 and without an agent (the log gets one line "Direktweg nicht angeboten"; the
+progress window shows *via local*). Only what could really go direct counts: top-level targets that already exist go over this PC anyway and do not count; entries below such targets, "A"/"a" pairs and pipes or devices do not count either. Symlinks count as files, bytes count regular files only.
+For big jobs the notice appears only after the job has been scanned. `q`/`Esc` in the notice cancels the copy; nothing
+is copied. If the notice stays open for a long time, the state from the end of the scan is copied: new files are not copied along, vanished ones end as errors; with `F6` nothing is deleted wrongly, as only verified entries are deleted. The same account (see below) always goes direct, without notice, whatever the size.
+
+*Risk (shown before EVERY start that reaches the threshold, nothing is stored):* during the transfer, **root or programs of your own
 account on server 1 can log in to server 2 as your user and set up permanent access there** (for example add
 their own key to `authorized_keys`). Confirm only if you trust server 1. `j`/`y` = direct, `n` = via this PC,
 `q`/`Esc` = cancel; `Enter` does nothing. Until you confirm, server 1 receives no agent at all.

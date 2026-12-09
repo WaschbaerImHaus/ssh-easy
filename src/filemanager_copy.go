@@ -50,7 +50,7 @@
 // der Auflöser der Warteschlange, nicht das übrige Kopieren (Build 94).
 //
 // @author Kurt Ingwer
-// @date   2026-12-08 11:26
+// @date   2026-12-09 17:07
 package main
 
 import (
@@ -223,6 +223,11 @@ type copyRequest struct {
 	// Direktübertragung (Build 94, filemanager_direct.go): Plan aus der
 	// bestandenen Vorprüfung (nil = alles über lokal). runCopy räumt ihn auf
 	direct *directPlan
+	// Gate des Direktwegs Server 1 -> Server 2 (Build 95,
+	// filemanager_direct_offer.go): runCopy entscheidet nach dem Erfassen
+	// über die Schwelle und wartet ab der Schwelle hier auf die Antwort der
+	// Oberfläche (nil = keine Schwelle, kein Warten)
+	directGate <-chan directAnswer
 }
 
 // copyConflictAnswer ist die Antwort auf "Ziel existiert schon".
@@ -328,12 +333,16 @@ type copyResult struct {
 }
 
 // copyEvent ist eine Meldung des Kopiervorgangs an die Oberfläche. Genau
-// eines der Felder progress, conflict (+ conflictInfo) oder result ist gesetzt.
+// eines der Felder progress, conflict (+ conflictInfo), directOffer oder
+// result ist gesetzt.
 type copyEvent struct {
 	progress     *copyProgress
 	conflict     string
 	conflictInfo copyConflictInfo
-	result       *copyResult
+	// directOffer - Auftrag über der Schwelle: Vorprüfung und Risikohinweis
+	// des Direktwegs, dann am Gate antworten (Build 95)
+	directOffer *directOffer
+	result      *copyResult
 }
 
 // copyNode ist ein erfasster Eintrag.
@@ -465,6 +474,12 @@ type copyRun struct {
 	// Direktweg: Besitzer dieser Verzeichnisse (Bezug für alle späteren
 	// Prüfungen am Ziel); nur runDirect schreibt
 	directOwner directOwner
+	// Direktweg Server 1 -> Server 2 (Build 95): oberste Namen, die beim
+	// Angebot frei waren (awaitDirect); runDirect nimmt nur, was auch bei
+	// seiner erneuten Prüfung frei ist. nil = kein Angebot (gleiches Konto,
+	// Tests ohne Gate) - dann gilt allein die Prüfung in runDirect. Nur die
+	// Goroutine von runCopy greift darauf zu (2026-12-09 17:07)
+	directOffered map[string]bool
 }
 
 // runCopy führt einen Kopierauftrag aus und meldet am Ende genau ein
@@ -472,7 +487,8 @@ type copyRun struct {
 // Beim Verschieben auf demselben Konto werden oberste Einträge zuerst per
 // Umbenennen verschoben (renameMoved); nur der Rest wird kopiert. Mit
 // req.direct läuft nach dem Erfassen zuerst der Direktweg (runDirect,
-// Build 94), danach der Rest über lokal. Zum Schluss: liegen gebliebene
+// Build 94), danach der Rest über lokal; mit req.directGate entscheidet
+// vorher awaitDirect über die Schwelle (Build 95). Zum Schluss: liegen gebliebene
 // Temp-Dateien löschen, DANN Rechte/Zeiten der Verzeichnisse setzen
 // (finishDirs, Reihenfolge seit 2026-12-08), Summenzeile der nicht
 // übernommenen Zeiten/Rechte ins Log.
@@ -481,7 +497,7 @@ type copyRun struct {
 // @param req - Auftrag
 // @param events - Kanal für Fortschritt, Rückfragen und Ergebnis
 // @param answers - Kanal für Antworten auf Rückfragen
-// @date   2026-12-08 11:26
+// @date   2026-12-09 14:37
 func runCopy(ctx context.Context, req copyRequest, events chan<- copyEvent, answers <-chan copyConflictAnswer) {
 	run, cancel := newCopyRun(ctx, req, events, answers)
 	defer cancel()
@@ -503,6 +519,10 @@ func runCopy(ctx context.Context, req copyRequest, events chan<- copyEvent, answ
 		}
 	}
 	run.sendProgress(true)
+	// Schwelle des Direktwegs Server 1 -> Server 2 (Build 95): erst mit den
+	// erfassten Zahlen entscheiden; ab der Schwelle fragt die Oberfläche
+	// (Vorprüfung, Risikohinweis), darunter still über lokal
+	nodes = run.awaitDirect(nodes)
 	// Direktübertragung (Build 94): was sie nicht belegt übertragen hat,
 	// läuft danach über lokal; ohne Plan bleibt nodes unverändert
 	nodes = run.runDirect(nodes)

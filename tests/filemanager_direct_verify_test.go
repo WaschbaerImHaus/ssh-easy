@@ -10,13 +10,14 @@
 // älteren Vorprüfung (F5, Esc, F5).
 //
 // @author Kurt Ingwer
-// @date   2026-12-08 22:18
+// @date   2026-12-09 15:05
 package main
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	tea "github.com/charmbracelet/bubbletea"
 	"io/fs"
 	"os"
 	"path"
@@ -570,6 +571,9 @@ func TestCopyDialogVerifyingAllLanguages(t *testing.T) {
 // wird aufgeräumt, es startet nichts. Erst das Ergebnis der zweiten Runde führt
 // zum Risikohinweis. Gegenprobe im Code: setzt man den Zähler in fmCopyState
 // zurück, trügen beide Runden dieselbe Nummer und der Test würde rot.
+// Build 95: Esc im Wartedialog meldet den Abbruch an den wartenden Vorgang;
+// dessen Ergebnis (abgebrochen, danach Neuladen der Fenster) wird abgearbeitet,
+// bevor die zweite Runde beginnt.
 func TestDirectStaleCheckAfterEscIgnored(t *testing.T) {
 	u := newDXUI(t, true)
 	cmd1 := u.confirm(t, "notiz.txt", "f5")
@@ -581,7 +585,9 @@ func TestDirectStaleCheckAfterEscIgnored(t *testing.T) {
 	if _, ok := late.(fmDirectCheckedMsg); !ok {
 		t.Fatalf("Nachricht %T", late)
 	}
-	u.key("esc")
+	var reload tea.Cmd
+	u.m, reload = cfUIDrive(t, u.m, u.key("esc"))
+	u.m = runCmd(t, u.m, reload)
 	if u.m.fm.dialog != fmDialogNone {
 		t.Fatalf("nach Esc Dialog %v", u.m.fm.dialog)
 	}

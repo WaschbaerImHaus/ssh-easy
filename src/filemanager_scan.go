@@ -27,7 +27,7 @@
 // Rundreise zurück.
 //
 // @author Kurt Ingwer
-// @date   2026-12-07 13:20
+// @date   2026-12-09 17:07
 package main
 
 import (
@@ -354,6 +354,37 @@ func (r *copyRun) countScanned(info os.FileInfo) {
 	r.sendProgressLocked(false)
 }
 
+// copyTally zählt Dateien und Bytes eines Auftrags so, wie Kopiervorgang
+// und Fortschrittsanzeige sie zählen: jeder Eintrag außer Verzeichnissen
+// ist eine Datei (auch Symlinks, Geräte, Pipes), Bytes zählen nur reguläre
+// Dateien - ohne Überlauf (satAdd), negative Servergrößen als 0.
+// Gemeinsam genutzt von assemble und der Schwelle des Direktwegs
+// (directJobSize, directCandidateSize; Build 95).
+//
+// @author Kurt Ingwer
+// @date   2026-12-09 17:07
+type copyTally struct {
+	// files - gezählte Dateien (ohne Verzeichnisse)
+	files int
+	// bytes - Summe der regulären Dateien
+	bytes int64
+}
+
+// add zählt einen Eintrag; Verzeichnisse zählen nicht.
+//
+// @param info - Angaben zum Eintrag (nil = nicht zählen)
+// @author Kurt Ingwer
+// @date   2026-12-09 17:07
+func (t *copyTally) add(info os.FileInfo) {
+	if info == nil || info.IsDir() {
+		return
+	}
+	t.files++
+	if info.Mode().IsRegular() {
+		t.bytes = satAdd(t.bytes, max(info.Size(), 0))
+	}
+}
+
 // assemble setzt die vorgelesenen Einträge in Kopierreihenfolge zusammen
 // (Tiefensuche, Verzeichnis vor Inhalt) und prüft dabei wie früher walk:
 // Grenzen, unsichere Namen, Lese- und Lstat-Fehler. Fehlt ein Eintrag,
@@ -363,10 +394,11 @@ func (r *copyRun) countScanned(info os.FileInfo) {
 // @param tops - oberste Einträge in der Reihenfolge von req.names (nil =
 // nicht vorgelesen: unsicher, in sich selbst oder schon umbenannt)
 // @return []copyNode - Einträge in Kopierreihenfolge
-// @date   2026-11-13 09:28
+// @date   2026-12-09 17:07
 func (r *copyRun) assemble(tops []*scanEntry) []copyNode {
 	var nodes []copyNode
-	files, dirs, bytes := 0, 0, int64(0)
+	var tally copyTally
+	dirs := 0
 	limit := func(top, p string) {
 		r.limitHit = true
 		r.fail(copyNode{top: top}, p, errCopyLimit)
@@ -397,10 +429,9 @@ func (r *copyRun) assemble(tops []*scanEntry) []copyNode {
 		node := copyNode{rel: e.rel, top: top, info: e.info}
 		nodes = append(nodes, node)
 		if !e.info.IsDir() {
-			files++
-			if e.info.Mode().IsRegular() {
-				bytes = satAdd(bytes, max(e.info.Size(), 0))
-			}
+			// Gemeinsame Zählung (copyTally, auch für die Schwelle des
+			// Direktwegs)
+			tally.add(e.info)
 			return
 		}
 		dirs++
@@ -444,7 +475,7 @@ func (r *copyRun) assemble(tops []*scanEntry) []copyNode {
 	}
 	// Genaue Summen statt der Zählung beim Vorlesen
 	r.mu.Lock()
-	r.progress.totalFiles, r.progress.totalDirs, r.progress.totalBytes = files, dirs, bytes
+	r.progress.totalFiles, r.progress.totalDirs, r.progress.totalBytes = tally.files, dirs, tally.bytes
 	r.mu.Unlock()
 	return nodes
 }

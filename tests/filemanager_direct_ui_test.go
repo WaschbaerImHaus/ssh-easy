@@ -9,7 +9,7 @@
 // Server sind Fakes (dxServer); die Vorprüfung läuft echt.
 //
 // @author Kurt Ingwer
-// @date   2026-12-08 16:20
+// @date   2026-12-09 15:05
 package main
 
 import (
@@ -33,11 +33,21 @@ type dxUI struct {
 
 // newDXUI öffnet den Datei-Manager mit zwei Fake-Servern. remote: Server 1 ->
 // Server 2 (verschiedene Hosts); sonst gleiches Konto (rechts Ordner "ziel").
+// Build 95: Bei remote senkt der Helfer die Schwelle des Direktwegs auf
+// 1 Datei / 1 Byte (per t.Cleanup zurückgesetzt), damit die bisherigen
+// Abläufe (Vorprüfung, Risikohinweis) mit der kleinen Testdatei laufen; die
+// Schwelle selbst prüft filemanager_direct_offer_test.go mit den
+// Standardwerten.
 func newDXUI(t *testing.T, remote bool) *dxUI {
 	t.Helper()
 	home := b94HomeEnv(t)
 	u := &dxUI{dxPrep: newDXPrep(t), home: home}
 	u.sameAccount = !remote
+	if remote {
+		oldF, oldB := directPromptMinFiles, directPromptMinBytes
+		directPromptMinFiles, directPromptMinBytes = 1, 1
+		t.Cleanup(func() { directPromptMinFiles, directPromptMinBytes = oldF, oldB })
+	}
 	u.srcMem.addDir("/home/a/ziel", 0o755)
 	m := newListTestModel(t, "Links", "Rechts")
 	if remote {
@@ -72,7 +82,10 @@ func newDXUI(t *testing.T, remote bool) *dxUI {
 }
 
 // confirm wählt name, drückt key (f5/f6) und Enter und liefert das Modell mit
-// dem Warte-Kommando der Vorprüfung (noch nicht ausgeführt).
+// dem Warte-Kommando der Vorprüfung (noch nicht ausgeführt). Build 95: Bei
+// Server 1 -> Server 2 (Gate) erfasst der Vorgang zuerst; confirm arbeitet die
+// Meldungen ab, bis das Angebot den Wartedialog öffnet (oder der Vorgang
+// endet), und liefert dann das Kommando der Vorprüfung.
 func (u *dxUI) confirm(t *testing.T, name, key string) tea.Cmd {
 	t.Helper()
 	m := cursorTo(t, u.m, name)
@@ -82,6 +95,13 @@ func (u *dxUI) confirm(t *testing.T, name, key string) tea.Cmd {
 	}
 	updated, cmd := m.Update(keyMsgFor("enter"))
 	u.m = updated.(AppModel)
+	// Build 95: Server 1 -> Server 2 erfasst zuerst, das Angebot kommt als Meldung;
+	// die Schleife endet mit dem Wartedialog, dem Ende des Vorgangs oder ohne Kommando
+	for i := 0; i < 1000 && u.m.fm.dialog == fmDialogCopying && u.m.fm.copy.directGate != nil && cmd != nil; i++ {
+		msg := cfExec(t, cmd)
+		updated, cmd = u.m.Update(msg)
+		u.m = updated.(AppModel)
+	}
 	return cmd
 }
 
@@ -277,6 +297,9 @@ func TestDirectUIRiskNoGoesLocal(t *testing.T) {
 // TestDirectUIRiskCancel prüft q und Esc im Risikohinweis (Kopieren und
 // Verschieben): Der ganze Vorgang ist abgebrochen (passende Meldung, kein
 // Dialog), der Plan verworfen und aufgeräumt, nichts kopiert, nichts gelöscht.
+// Build 95: Der Vorgang wartet am Gate; die Taste meldet den Abbruch dorthin,
+// die Oberfläche wartet auf das Ergebnis (Dialog „Kopieren“, cancelling) und
+// zeigt erst dann die Abbruchmeldung. Das Ergebnis wird mit finish abgewartet.
 func TestDirectUIRiskCancel(t *testing.T) {
 	for _, move := range []bool{false, true} {
 		for _, key := range []string{"q", "esc"} {
@@ -287,9 +310,11 @@ func TestDirectUIRiskCancel(t *testing.T) {
 					fkey, want = "f6", txtFMMoveCancelled
 				}
 				u.toRisk(t, "notiz.txt", fkey)
-				if cmd := u.key(key); cmd != nil {
-					t.Errorf("Abbruch löste ein Kommando aus")
+				cmd := u.key(key)
+				if cmd == nil || u.m.fm.dialog != fmDialogCopying || !u.m.fm.copy.cancelling {
+					t.Fatalf("Abbruch: Kommando %v, Dialog %v; erwartet Warten auf das Ergebnis", cmd != nil, u.m.fm.dialog)
 				}
+				u.finish(t, cmd)
 				if u.m.fm.dialog != fmDialogNone || u.m.fm.copy.directPlan != nil || u.m.state != ViewFileManager {
 					t.Errorf("Dialog %v, Plan übrig %v, Ansicht %v; erwartet sauber abgebrochen", u.m.fm.dialog, u.m.fm.copy.directPlan != nil, u.m.state)
 				}
@@ -449,7 +474,9 @@ func TestDirectUIStaleResultDiscardsPlan(t *testing.T) {
 // TestDirectUIEscInWaitDialog prüft Esc und q im Wartedialog: Der ganze
 // Vorgang ist abgebrochen (Meldung, kein Dialog), die Frist der Vorprüfung ist
 // beendet; ein spätes Ergebnis (auch ein bestandener Plan) wird verworfen und
-// aufgeräumt, ohne dass etwas startet.
+// aufgeräumt, ohne dass etwas startet. Build 95: Der wartende Vorgang meldet
+// sich mit „abgebrochen“; die Taste führt in den Wartezustand auf dieses
+// Ergebnis, finish treibt es zu Ende.
 func TestDirectUIEscInWaitDialog(t *testing.T) {
 	for _, key := range []string{"esc", "q"} {
 		t.Run(key, func(t *testing.T) {
@@ -459,9 +486,11 @@ func TestDirectUIEscInWaitDialog(t *testing.T) {
 				t.Fatalf("Dialog %v, erwartet Wartedialog mit Abbruchfunktion", u.m.fm.dialog)
 			}
 			check := u.m.fm.copy.directCheck
-			if follow := u.key(key); follow != nil {
-				t.Errorf("Abbruch löste ein Kommando aus")
+			follow := u.key(key)
+			if follow == nil {
+				t.Fatalf("Abbruch ohne Warten auf das Ergebnis")
 			}
+			u.finish(t, follow)
 			if u.m.fm.dialog != fmDialogNone || u.m.fm.copy.directCancel != nil || u.m.fm.message != u.m.tr(txtFMCopyCancelled) {
 				t.Errorf("Dialog %v, Abbruchfunktion %v, Meldung %q; erwartet sauber abgebrochen", u.m.fm.dialog, u.m.fm.copy.directCancel != nil, u.m.fm.message)
 			}
@@ -477,7 +506,7 @@ func TestDirectUIEscInWaitDialog(t *testing.T) {
 			if reason != directOK {
 				t.Fatalf("Vorprüfung = %v", reason)
 			}
-			updated, follow := u.m.Update(fmDirectCheckedMsg{session: u.m.fm.session, check: check, plan: plan, reason: directOK})
+			updated, follow = u.m.Update(fmDirectCheckedMsg{session: u.m.fm.session, check: check, plan: plan, reason: directOK})
 			u.m = updated.(AppModel)
 			if follow != nil || u.m.fm.dialog != fmDialogNone {
 				t.Errorf("spätes Ergebnis startete etwas: Dialog %v, Kommando %v", u.m.fm.dialog, follow != nil)
@@ -742,7 +771,7 @@ func TestDirectUISummary(t *testing.T) {
 		return fmt.Sprintf(m.tr(txtFMDirectFallback), m.tr(key))
 	}
 	// Reihenfolge der Gründe: alle mit Text müssen den Zusatz bekommen
-	for r := directNoServer; r <= directTargetPattern; r++ {
+	for r := directNoServer; r <= directBelowThreshold; r++ {
 		m.fm.copy.directReason = r
 		got := m.fmDirectSummary(copyResult{files: 2})
 		if want := why(r); (want == "") != (got == "") || (want != "" && got != " · "+want) {
@@ -792,7 +821,7 @@ func TestDirectUIReasonTextsAllLanguages(t *testing.T) {
 		if s := m.tr(txtFMCopyRouteSplit); strings.Count(s, "%d") != 2 {
 			t.Errorf("%s: txtFMCopyRouteSplit = %q, erwartet zwei %%d", opt.Code, s)
 		}
-		for r := directNoServer; r <= directTargetPattern; r++ {
+		for r := directNoServer; r <= directBelowThreshold; r++ {
 			key, ok := directReasonText(r)
 			if !ok {
 				continue

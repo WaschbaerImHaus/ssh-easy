@@ -17,7 +17,7 @@
 // absurd lange und bösartig gebaute Eingaben.
 //
 // @author Kurt Ingwer
-// @date   2026-12-07 14:45
+// @date   2026-12-09 15:05
 package main
 
 import (
@@ -302,12 +302,14 @@ func TestDirectStaticFacts(t *testing.T) {
 
 // TestDirectReasonTexts prüft: Jeder Grund hat genau eine Logzeile (nicht
 // leer, ohne Zeilenumbruch, voneinander verschieden), und der kurze Grund für
-// Fortschritt und Ergebnis erscheint nur dort, wo er nützt.
+// Fortschritt und Ergebnis erscheint nur dort, wo er nützt. Build 95:
+// directBelowThreshold („unter der Schwelle“) hat eine eigene Logzeile, wird
+// aber nie angezeigt - kleine Kopien sollen nicht stören.
 func TestDirectReasonTexts(t *testing.T) {
 	all := []directReason{directOK, directPending, directNoServer, directExecOff, directNoExec, directRsyncSource,
 		directRsyncTarget, directOpenSSHOld, directNoTargetKey, directKnownHosts, directBadConfig, directConnectFailed,
 		directKillUnsafe, directJobDirFailed, directForwardDenied, directProbeFailed, directTimeout, directAborted,
-		directUserChoice, directGuardFailed, directTargetPattern}
+		directUserChoice, directGuardFailed, directTargetPattern, directBelowThreshold}
 	seen := map[string]directReason{}
 	for _, r := range all {
 		line := directReasonLog(r)
@@ -325,7 +327,7 @@ func TestDirectReasonTexts(t *testing.T) {
 	// Anzeigbare Gründe haben einen Text, die übrigen nicht
 	for _, r := range all {
 		_, show := directReasonText(r)
-		wantHidden := r == directOK || r == directPending || r == directNoServer || r == directAborted
+		wantHidden := r == directOK || r == directPending || r == directNoServer || r == directAborted || r == directBelowThreshold
 		if show == wantHidden {
 			t.Errorf("Grund %d: Anzeige = %v, erwartet %v", r, show, !wantHidden)
 		}

@@ -274,7 +274,18 @@ genau **einen** Schlüssel (die Schlüsseldatei, mit der ssh-easy selbst Server 
 nie ein anderer Schlüssel. Passwörter und Schlüsseldateien werden nie auf Server 1 kopiert. Server 1 bekommt nur den
 Host-Key von Server 2 aus deiner `known_hosts` und prüft ihn streng.
 
-*Risiko (vor JEDEM Start als Hinweis, nichts wird gespeichert):* Während der Übertragung können **Root oder Programme
+*Schwelle (Build 95):* Der Direktweg zwischen zwei verschiedenen Konten wird nur bei Aufträgen ab **10.000 Dateien
+oder ab 1 GiB** angeboten (beide Grenzen einschließlich). Kleinere Aufträge laufen sofort über diesen PC, ohne Fenster,
+ohne Vorprüfung, ohne Befehl auf Server 1 und ohne Agent (das Log bekommt eine Zeile „Direktweg nicht angeboten“; das
+Fortschrittsfenster zeigt *über lokal*). Die Schwelle zählt nur, was direkt ginge: Oberste Ziele, die schon existieren, laufen ohnehin über diesen PC und zählen
+nicht; Einträge darunter, A/a-Paare sowie Pipes und Geräte zählen ebenfalls nicht. Symlinks zählen als Dateien, Bytes
+zählen nur reguläre Dateien. Bei großen Aufträgen erscheint der Hinweis erst, nachdem der Auftrag erfasst wurde. `q`/`Esc` im
+Hinweis bricht das Kopieren ab; es wird nichts kopiert. Bleibt der Hinweis lange offen, wird der Stand vom Ende des
+Erfassens kopiert: Neue Dateien werden nicht mitkopiert, verschwundene enden als Fehler; bei `F6` wird nichts falsch
+gelöscht, weil nur Verifiziertes gelöscht wird. Dasselbe Konto (siehe unten) geht immer direkt, ohne Hinweis,
+egal wie groß.
+
+*Risiko (vor JEDEM Start, der die Schwelle erreicht, als Hinweis, nichts wird gespeichert):* Während der Übertragung können **Root oder Programme
 deines eigenen Kontos auf Server 1 sich als dein Benutzer bei Server 2 anmelden und dort dauerhaften Zugang einrichten**
 (zum Beispiel einen eigenen Schlüssel in `authorized_keys` eintragen). Nur bestätigen, wenn du Server 1 vertraust.
 `j`/`y` = direkt, `n` = über diesen PC, `q`/`Esc` = abbrechen; `Enter` bewirkt nichts. Bis zur Bestätigung bekommt

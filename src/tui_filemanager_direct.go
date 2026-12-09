@@ -1,17 +1,25 @@
-// Paket main - Datei-Manager: Oberfläche der Direktübertragung (Build 94, T5)
+// Paket main - Datei-Manager: Oberfläche der Direktübertragung (Build 94, T5;
+// Schwelle Build 95)
 //
 // Nach der Bestätigung von F5/F6 (Enter) gilt:
 //   - Sind nicht beide Fenster Exec-fähige Server (Lokaler PC beteiligt)
 //     oder hing Exec schon, startet das Kopieren sofort über lokal wie
 //     bisher (eine Logzeile).
-//   - Sonst läuft die Vorprüfung (prepareDirect) im Hintergrund mit
-//     Wartedialog (fmDialogDirectCheck, höchstens directCheckTimeout, Esc
-//     bricht den ganzen Vorgang ab). Scheitert eine Bedingung, startet das
-//     Kopieren sofort über lokal; Fortschritt und Ergebnis nennen den
-//     kurzen Grund.
-//   - Bestanden bei gleichem Konto: Start direkt auf dem Server, OHNE
-//     Hinweis (kein Schlüssel verlässt den PC).
-//   - Bestanden bei Server 1 -> Server 2: Risikohinweis (fmDialogDirectRisk)
+//   - Gleiches Konto: Die Vorprüfung (prepareDirect) läuft VOR dem Start im
+//     Hintergrund mit Wartedialog (fmDialogDirectCheck, höchstens
+//     directCheckTimeout, Esc bricht den ganzen Vorgang ab). Bestanden:
+//     Start direkt auf dem Server, OHNE Hinweis (kein Schlüssel verlässt
+//     den PC), unabhängig von der Größe. Gescheitert: sofort über lokal;
+//     Fortschritt und Ergebnis nennen den kurzen Grund.
+//   - Server 1 -> Server 2 (Build 95, Nutzerwunsch „das Fenster stört“):
+//     Das Kopieren startet sofort mit einem Gate (fmCopyState.directGate)
+//     und erfasst zuerst. Unter der Schwelle (directPromptMinFiles Dateien
+//     und directPromptMinBytes Bytes, filemanager_direct_offer.go) läuft es
+//     still über lokal weiter - keine Vorprüfung, kein Hinweis, kein Agent.
+//     Ab der Schwelle meldet es directOffer; erst dann laufen Wartedialog
+//     und Vorprüfung wie oben, das Ergebnis geht als Antwort ans Gate
+//     (fmDirectProceed), Abbruch über fmDirectCancel.
+//   - Vorprüfung bestanden bei Server 1 -> Server 2: Risikohinweis (fmDialogDirectRisk)
 //     vor JEDEM Start, nichts wird gespeichert. j/y = direkt, n = über
 //     diesen PC, q/Esc = abbrechen; Enter bewirkt nichts (kein Enter-Enter
 //     ins Folgenreiche). Server-Namen nur bereinigt (sanitizeFileName ->
@@ -36,7 +44,7 @@
 // Quell- und Zielverzeichnis, runCopy verwirft ihn bei Abweichung.
 //
 // @author Kurt Ingwer
-// @date   2026-12-08 16:15
+// @date   2026-12-09 14:37
 package main
 
 import (
@@ -61,12 +69,13 @@ type fmDirectCheckedMsg struct {
 
 // applyFM übernimmt das Ergebnis der Vorprüfung: veraltet = Plan
 // aufräumen; bestanden = Risikohinweis bzw. (gleiches Konto) Start auf dem
-// Server; gescheitert = Start über lokal mit Grund.
+// Server; gescheitert = über lokal mit Grund (Start bzw. Antwort am Gate,
+// fmDirectProceed).
 //
 // @param m - Modell
 // @return tea.Model - Modell
 // @return tea.Cmd - Folgekommando
-// @date   2026-12-07 13:20
+// @date   2026-12-09 14:37
 func (msg fmDirectCheckedMsg) applyFM(m AppModel) (tea.Model, tea.Cmd) {
 	if m.state != ViewFileManager || msg.session != m.fm.session ||
 		m.fm.dialog != fmDialogDirectCheck || msg.check != m.fm.copy.directCheck {
@@ -79,7 +88,7 @@ func (msg fmDirectCheckedMsg) applyFM(m AppModel) (tea.Model, tea.Cmd) {
 	}
 	if msg.reason == directOK && msg.plan != nil {
 		if msg.plan.mode == directModeServer {
-			return m.fmLaunchCopy(msg.plan)
+			return m.fmDirectProceed(msg.plan, directOK)
 		}
 		m.fm.copy.directPlan = msg.plan
 		m.fm.dialog = fmDialogDirectRisk
@@ -87,7 +96,7 @@ func (msg fmDirectCheckedMsg) applyFM(m AppModel) (tea.Model, tea.Cmd) {
 	}
 	msg.plan.discard()
 	m.fm.copy.directReason = msg.reason
-	return m.fmLaunchCopy(nil)
+	return m.fmDirectProceed(nil, msg.reason)
 }
 
 // fmDirectInput beschreibt den bestätigten Auftrag für die Vorprüfung.
@@ -114,13 +123,14 @@ func (m AppModel) fmDirectInput() directInput {
 	return in
 }
 
-// fmStartCopy wird nach der Bestätigung aufgerufen: Vorprüfung des
-// Direktwegs, wo sie in Frage kommt, sonst sofort über lokal. Die Nummer
-// der Vorprüfung kommt aus fileManager.directCheckSeq (Fix 2026-12-08).
+// fmStartCopy wird nach der Bestätigung aufgerufen: feststehender Grund =
+// sofort über lokal; gleiches Konto = Vorprüfung vor dem Start; Server 1 ->
+// Server 2 = Start mit Gate, die Schwelle entscheidet erst nach dem
+// Erfassen (Build 95, awaitDirect).
 //
 // @return tea.Model - Modell mit Warte- bzw. Fortschrittsdialog
 // @return tea.Cmd - Vorprüfung bzw. Warten auf die erste Meldung
-// @date   2026-12-08 16:15
+// @date   2026-12-09 14:37
 func (m AppModel) fmStartCopy() (tea.Model, tea.Cmd) {
 	in := m.fmDirectInput()
 	reason := decideDirect(staticDirectFacts(in))
@@ -132,6 +142,23 @@ func (m AppModel) fmStartCopy() (tea.Model, tea.Cmd) {
 		m.fm.copy.directReason = reason
 		return m.fmLaunchCopy(nil)
 	}
+	if !in.sameAccount {
+		// Server 1 -> Server 2: erst erfassen, dann entscheiden. Puffer 1:
+		// Die Oberfläche antwortet genau einmal und blockiert nie
+		m.fm.copy.directGate = make(chan directAnswer, 1)
+		return m.fmLaunchCopy(nil)
+	}
+	return m.fmStartDirectCheck(in)
+}
+
+// fmStartDirectCheck startet die Vorprüfung mit Wartedialog. Die Nummer der
+// Vorprüfung kommt aus fileManager.directCheckSeq (Fix 2026-12-08).
+//
+// @param in - Auftrag
+// @return tea.Model - Modell mit Wartedialog
+// @return tea.Cmd - Vorprüfung
+// @date   2026-12-09 14:37
+func (m AppModel) fmStartDirectCheck(in directInput) (tea.Model, tea.Cmd) {
 	ctx, cancel := context.WithTimeout(context.Background(), directCheckTimeout)
 	// Nummer aus dem Sitzungszähler (nie zurückgesetzt, Fix 2026-12-08):
 	// F5 -> Esc -> F5 bekommt eine neue Nummer, das späte Ergebnis der
@@ -148,12 +175,12 @@ func (m AppModel) fmStartCopy() (tea.Model, tea.Cmd) {
 }
 
 // handleFMDirectKeys verarbeitet Tasten im Wartedialog und im
-// Risikohinweis.
+// Risikohinweis (mit Gate: Antwort an den wartenden Vorgang, Build 95).
 //
 // @param key - Taste
 // @return tea.Model - Modell
 // @return tea.Cmd - Folgekommando
-// @date   2026-12-07 13:20
+// @date   2026-12-09 14:37
 func (m AppModel) handleFMDirectKeys(key string) (tea.Model, tea.Cmd) {
 	switch m.fm.dialog {
 	case fmDialogDirectCheck:
@@ -163,14 +190,14 @@ func (m AppModel) handleFMDirectKeys(key string) (tea.Model, tea.Cmd) {
 				m.fm.copy.directCancel()
 				m.fm.copy.directCancel = nil
 			}
-			return m.fmDirectAbort(), nil
+			return m.fmDirectCancel()
 		}
 	case fmDialogDirectRisk:
 		switch key {
 		case "j", "y":
 			plan := m.fm.copy.directPlan
 			m.fm.copy.directPlan = nil
-			return m.fmLaunchCopy(plan)
+			return m.fmDirectProceed(plan, directOK)
 		case "n":
 			m.fm.copy.directPlan.discard()
 			m.fm.copy.directPlan = nil
@@ -178,11 +205,11 @@ func (m AppModel) handleFMDirectKeys(key string) (tea.Model, tea.Cmd) {
 				m.sshManager.logger.Info("%s", directReasonLog(directUserChoice))
 			}
 			m.fm.copy.directReason = directUserChoice
-			return m.fmLaunchCopy(nil)
+			return m.fmDirectProceed(nil, directUserChoice)
 		case "q", "esc":
 			m.fm.copy.directPlan.discard()
 			m.fm.copy.directPlan = nil
-			return m.fmDirectAbort(), nil
+			return m.fmDirectCancel()
 		}
 		// Enter und alle anderen Tasten: nichts (bewusste Wahl)
 	}
@@ -203,15 +230,93 @@ func (m AppModel) fmDirectAbort() AppModel {
 	return m
 }
 
-// fmDirectDiscard räumt beim Schließen des Datei-Managers eine laufende
-// Vorprüfung und einen unbestätigten Plan auf.
+// fmDirectOffered verarbeitet das Angebot des wartenden Vorgangs (Auftrag
+// über der Schwelle, Build 95): Vorprüfung mit Wartedialog starten. Kreuzt
+// sich das Angebot mit Esc im Fortschritt, antwortet es sofort mit Abbruch.
 //
-// @date   2026-12-07 13:20
+// @return tea.Model - Modell
+// @return tea.Cmd - Vorprüfung bzw. Warten auf die nächste Meldung
+// @date   2026-12-09 14:37
+func (m AppModel) fmDirectOffered() (tea.Model, tea.Cmd) {
+	if m.fm.copy.directGate == nil {
+		// Kann nicht vorkommen (Angebot nur mit Gate): weiter warten
+		return m, m.waitCopyEvent()
+	}
+	if m.fm.copy.cancelling {
+		m.fmDirectAnswer(directAnswer{abort: true})
+		return m, m.waitCopyEvent()
+	}
+	return m.fmStartDirectCheck(m.fmDirectInput())
+}
+
+// fmDirectAnswer gibt dem wartenden Vorgang seine Antwort, ohne je zu
+// blockieren (Puffer 1). Ist der Puffer schon belegt, wird ein Plan
+// aufgeräumt statt verloren.
+//
+// @param answer - Antwort
+// @date   2026-12-09 14:37
+func (m AppModel) fmDirectAnswer(answer directAnswer) {
+	select {
+	case m.fm.copy.directGate <- answer:
+	default:
+		answer.plan.discard()
+	}
+}
+
+// fmDirectProceed setzt nach Vorprüfung bzw. Risikohinweis fort: ohne Gate
+// startet das Kopieren (bisheriger Ablauf), mit Gate bekommt der wartende
+// Vorgang Plan bzw. Grund, und der Fortschritt übernimmt wieder.
+//
+// @param plan - Plan (nil = über lokal)
+// @param reason - Grund für „über lokal“ (directOK = keiner)
+// @return tea.Model - Modell mit Fortschrittsdialog
+// @return tea.Cmd - Warten auf die nächste Meldung
+// @date   2026-12-09 14:37
+func (m AppModel) fmDirectProceed(plan *directPlan, reason directReason) (tea.Model, tea.Cmd) {
+	if m.fm.copy.directGate == nil {
+		return m.fmLaunchCopy(plan)
+	}
+	m.fmDirectAnswer(directAnswer{plan: plan, reason: reason})
+	m.fm.dialog = fmDialogCopying
+	return m, m.waitCopyEvent()
+}
+
+// fmDirectCancel bricht im Warte- oder Hinweisdialog den ganzen Vorgang ab:
+// ohne Gate sofort (fmDirectAbort), mit Gate über den wartenden Vorgang -
+// er meldet sich mit „abgebrochen“ (fmFinishCopy), nichts wurde kopiert.
+//
+// @return tea.Model - Modell
+// @return tea.Cmd - nil bzw. Warten auf das Ergebnis
+// @date   2026-12-09 14:37
+func (m AppModel) fmDirectCancel() (tea.Model, tea.Cmd) {
+	if m.fm.copy.directGate == nil {
+		return m.fmDirectAbort(), nil
+	}
+	m.fmDirectAnswer(directAnswer{abort: true})
+	if m.fm.copy.cancel != nil {
+		m.fm.copy.cancel()
+	}
+	m.fm.copy.cancelling = true
+	m.fm.dialog = fmDialogCopying
+	return m, m.waitCopyEvent()
+}
+
+// fmDirectDiscard räumt beim Schließen des Datei-Managers eine laufende
+// Vorprüfung und einen unbestätigten Plan auf. Wartet ein Vorgang am Gate
+// (Warte- oder Hinweisdialog, Build 95), bekommt er den Abbruch.
+//
+// @date   2026-12-09 14:37
 func (m AppModel) fmDirectDiscard() {
 	if m.fm.copy.directCancel != nil {
 		m.fm.copy.directCancel()
 	}
 	m.fm.copy.directPlan.discard()
+	if m.fm.copy.directGate != nil && (m.fm.dialog == fmDialogDirectCheck || m.fm.dialog == fmDialogDirectRisk) {
+		m.fmDirectAnswer(directAnswer{abort: true})
+		if m.fm.copy.cancel != nil {
+			m.fm.copy.cancel()
+		}
+	}
 }
 
 // fmConnLabel liefert den Anzeigenamen einer Verbindung: Name (Host),

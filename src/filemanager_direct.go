@@ -154,6 +154,10 @@ const (
 	// directTargetPattern - Zielpfad enthält *, ?, [ oder \ (der empfangende
 	// rsync löst ihn bei -s als Muster auf; Sicherheitsfix 2026-12-08)
 	directTargetPattern
+	// directBelowThreshold - Server 1 -> Server 2: Auftrag unter der Schwelle
+	// (directPromptMinFiles/-Bytes, Build 95); weder Vorprüfung noch
+	// Hinweis, kein Grund in der Anzeige
+	directBelowThreshold
 )
 
 // Grenzen und Zeiten des Direktwegs (Variablen, damit Tests sie ändern können)
@@ -428,7 +432,7 @@ func pendingOr(c directCheck, reason directReason) directReason {
 //
 // @param reason - Grund
 // @return string - Text
-// @date   2026-12-07 13:20
+// @date   2026-12-09 14:37
 func directReasonLog(reason directReason) string {
 	switch reason {
 	case directOK:
@@ -471,6 +475,10 @@ func directReasonLog(reason directReason) string {
 		return "Direktweg nicht möglich: Kopfprüfung des rsync-Befehls gescheitert, nichts übertragen - über lokal"
 	case directTargetPattern:
 		return "Direktweg nicht möglich: Zielpfad enthält *, ?, [ oder \\ (rsync würde ihn am Ziel als Muster auflösen) - über lokal"
+	case directBelowThreshold:
+		// Die Zeile mit den Zahlen schreibt awaitDirect
+		// (directBelowThresholdLog); dieser Text ist der allgemeine Fall
+		return "Direktweg nicht angeboten: Auftrag unter der Schwelle - über lokal"
 	}
 	return "Direktweg nicht möglich - über lokal"
 }
@@ -479,11 +487,12 @@ func directReasonLog(reason directReason) string {
 //
 // @param reason - Grund
 // @return textKey - Text
-// @return bool - false = nicht anzeigen (directOK, offen, Lokaler PC, Esc)
-// @date   2026-12-07 13:20
+// @return bool - false = nicht anzeigen (directOK, offen, Lokaler PC, Esc,
+// unter der Schwelle - Build 95: kleine Kopien sollen nicht stören)
+// @date   2026-12-09 14:37
 func directReasonText(reason directReason) (textKey, bool) {
 	switch reason {
-	case directOK, directPending, directNoServer, directAborted:
+	case directOK, directPending, directNoServer, directAborted, directBelowThreshold:
 		return "", false
 	case directExecOff, directNoExec:
 		return txtFMDirectWhyExec, true

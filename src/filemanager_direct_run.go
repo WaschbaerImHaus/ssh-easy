@@ -80,7 +80,7 @@
 // einer älteren Vorprüfung), wird verworfen; alles läuft über lokal.
 //
 // @author Kurt Ingwer
-// @date   2026-12-08 23:55
+// @date   2026-12-09 17:07
 package main
 
 import (
@@ -101,7 +101,7 @@ import (
 //
 // @param nodes - erfasste Einträge
 // @return []copyNode - Rest für den Weg über lokal
-// @date   2026-12-08 16:15
+// @date   2026-12-09 17:07
 func (r *copyRun) runDirect(nodes []copyNode) []copyNode {
 	plan := r.req.direct
 	if plan == nil {
@@ -126,7 +126,10 @@ func (r *copyRun) runDirect(nodes []copyNode) []copyNode {
 		markEnded()
 		return nodes
 	}
-	candidates := r.directCandidates(nodes)
+	// Erneut prüfen: bis zum „j“ kann sich das Ziel geändert haben. Mit
+	// Angebot (awaitDirect) nur, was auch damals frei war - der Nutzer
+	// stimmte genau diesem Umfang zu (Build 95)
+	candidates := directIntersect(r.directCandidates(nodes), r.directOffered)
 	if len(candidates) == 0 {
 		markEnded()
 		plan.log("Direktweg: alle obersten Ziele existieren schon - über lokal")
@@ -318,6 +321,26 @@ func (r *copyRun) directCandidates(nodes []copyNode) map[string]bool {
 		mu.Unlock()
 	})
 	return out
+}
+
+// directIntersect beschränkt die aktuellen Kandidaten auf die beim Angebot
+// gemerkten (Build 95). Ohne Angebot (nil) bleiben sie unverändert.
+//
+// @param current - Kandidaten der erneuten Prüfung (wird verändert)
+// @param offered - Kandidaten beim Angebot (nil = kein Angebot)
+// @return map[string]bool - Kandidaten in beiden Prüfungen
+// @author Kurt Ingwer
+// @date   2026-12-09 17:07
+func directIntersect(current, offered map[string]bool) map[string]bool {
+	if offered == nil {
+		return current
+	}
+	for name := range current {
+		if !offered[name] {
+			delete(current, name)
+		}
+	}
+	return current
 }
 
 // directDirtyDirs liefert alle Verzeichnisse, unter denen der Scan etwas

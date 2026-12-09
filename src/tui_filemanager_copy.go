@@ -164,6 +164,10 @@ type fmCopyState struct {
 	directCancel context.CancelFunc
 	directPlan   *directPlan
 	directReason directReason
+	// Gate des Direktwegs Server 1 -> Server 2 (Build 95): Der Vorgang
+	// wartet nach dem Erfassen ab der Schwelle auf genau eine Antwort
+	// (nil = gleiches Konto bzw. feststehender Grund, kein Gate)
+	directGate chan directAnswer
 }
 
 // fmSelection liefert die zu bearbeitenden Namen des aktiven Fensters:
@@ -219,10 +223,13 @@ func (m AppModel) fmOpenCopyConfirm(move bool) (tea.Model, tea.Cmd) {
 // fmLaunchCopy startet den Kopiervorgang im Hintergrund (Build 94: nach
 // der Vorprüfung des Direktwegs, fmStartCopy in tui_filemanager_direct.go).
 //
+// Mit fmCopyState.directGate (Build 95) entscheidet der Vorgang nach dem
+// Erfassen über die Schwelle des Direktwegs.
+//
 // @param plan - Plan der Direktübertragung (nil = alles über lokal)
 // @return tea.Model - Modell mit Fortschrittsdialog
 // @return tea.Cmd - wartet auf die erste Meldung
-// @date   2026-12-07 13:20
+// @date   2026-12-09 14:37
 func (m AppModel) fmLaunchCopy(plan *directPlan) (tea.Model, tea.Cmd) {
 	src := m.fm.panels[m.fm.copy.source]
 	dst := m.fm.panels[1-m.fm.copy.source]
@@ -252,6 +259,11 @@ func (m AppModel) fmLaunchCopy(plan *directPlan) (tea.Model, tea.Cmd) {
 		progressBox: m.fm.copy.progressBox,
 		// Direktübertragung (Build 94); runCopy räumt den Plan auf
 		direct: plan,
+	}
+	if m.fm.copy.directGate != nil {
+		// Server 1 -> Server 2 (Build 95): Entscheidung erst nach dem
+		// Erfassen (awaitDirect)
+		req.directGate = m.fm.copy.directGate
 	}
 	// Entfernte liegen gebliebene Temp-Dateien ins Log (Build 82)
 	if m.sshManager != nil && m.sshManager.logger != nil {
@@ -307,12 +319,13 @@ func (m AppModel) waitCopyEvent() tea.Cmd {
 // Rückfrage endet das Warten am Kanal; bis zur Antwort holt ein Zeitgeber
 // den weiterlaufenden Fortschritt (Build 94). Fortschrittsmeldungen, die
 // älter sind als der angezeigte Stand (copyProgress.seq), werden verworfen
-// (2026-12-08).
+// (2026-12-08). Ein Angebot des Direktwegs (directOffer, Build 95) öffnet
+// die Vorprüfung (fmDirectOffered).
 //
 // @param msg - Meldung
 // @return tea.Model - Aktualisiertes Modell
-// @return tea.Cmd - nächstes Warten, Zeitgeber bzw. Neuladen des Zielfensters
-// @date   2026-12-08 11:26
+// @return tea.Cmd - nächstes Warten, Zeitgeber, Vorprüfung bzw. Neuladen des Zielfensters
+// @date   2026-12-09 14:37
 func (m AppModel) handleFMCopyEvent(msg fmCopyEventMsg) (tea.Model, tea.Cmd) {
 	if msg.session != m.fm.session || m.state != ViewFileManager {
 		return m, nil
@@ -342,6 +355,10 @@ func (m AppModel) handleFMCopyEvent(msg fmCopyEventMsg) (tea.Model, tea.Cmd) {
 		m.fm.copy.conflictInfo = event.conflictInfo
 		m.fm.copy.question++
 		return m, m.fmCopyRefreshCmd()
+	case event.directOffer != nil:
+		// Auftrag über der Schwelle (Build 95): Vorprüfung und Hinweis;
+		// bis zur Antwort am Gate wartet niemand am Kanal
+		return m.fmDirectOffered()
 	case event.result != nil:
 		return m.fmFinishCopy(*event.result)
 	}
