@@ -6,7 +6,7 @@
 // ausprobiert, ohne den Benutzer nach der Methode zu fragen.
 //
 // @author Kurt Ingwer
-// @date   2026-10-30 16:13
+// @date   2026-12-07 13:45
 package main
 
 import (
@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -149,18 +150,20 @@ func (m *SSHManager) ConnectAuto(conn Connection) (*ConnectionStatus, error) {
 // @return context.Context - Kontext der Verbindung (Tunnel/Keepalive)
 // @return *ConnectionStatus - Status der aufgebauten Verbindung
 // @return error - Fehler wenn keine Methode funktioniert
-// @date   2026-10-21 19:45
+// @date   2026-12-07 13:45
 func (m *SSHManager) dialAuto(conn Connection) (context.Context, *ConnectionStatus, error) {
 	m.logger.Info("Auto-Verbindung zu %s@%s:%d...", conn.User, conn.Host, conn.Port)
 
 	// 1. Gecachte Methode als erstes probieren (spart unnötige Versuche)
 	if entry := m.authCache.Get(conn.ID); entry != nil {
 		m.logger.Info("Probiere gecachte Auth-Methode für %s: %s", conn.Name, entry.Method)
-		if method := m.buildMethodFromCache(conn, entry.Method); method != nil {
-			ctx, status, err := m.dialSSH(conn, []ssh.AuthMethod{method}, InitialConnectTimeout)
+		if method, pub := m.buildMethodFromCache(conn, entry.Method); method != nil {
+			// Genau eine Methode: ihre Art ist die der erfolgreichen Anmeldung
+			ctx, status, err := m.dialSSH(conn, []ssh.AuthMethod{method}, InitialConnectTimeout, clientAuthMethodFromCacheKey(entry.Method))
 			if err == nil {
 				m.logger.Info("Gecachte Methode erfolgreich für %s", conn.Name)
 				m.authCache.RecordSuccess(conn.ID, entry.Method)
+				recordKeyAuthFromMethod(status.SSHClient, entry.Method, pub)
 				return ctx, status, nil
 			}
 			// Fehlerzähler nur bei echten Auth-Fehlern erhöhen (falscher Schlüssel).
@@ -178,7 +181,7 @@ func (m *SSHManager) dialAuto(conn Connection) (context.Context, *ConnectionStat
 	}
 
 	// 2. Alle Methoden einzeln durchprobieren und die funktionierende cachen
-	ctx, status, successMethod, err := m.connectAutoDiscover(conn)
+	ctx, status, successMethod, successKey, err := m.connectAutoDiscover(conn)
 	if err != nil {
 		m.logger.Info("Auto-Verbindung fehlgeschlagen für %s: %v", conn.Name, err)
 		return nil, nil, err
@@ -186,6 +189,7 @@ func (m *SSHManager) dialAuto(conn Connection) (context.Context, *ConnectionStat
 
 	// Erfolgreiche Methode für zukünftige Verbindungen merken
 	m.authCache.RecordSuccess(conn.ID, successMethod)
+	recordKeyAuthFromMethod(status.SSHClient, successMethod, successKey)
 	m.logger.Info("Auto-Verbindung zu %s hergestellt (%s)", conn.Name, successMethod)
 	return ctx, status, nil
 }
@@ -195,12 +199,14 @@ func (m *SSHManager) dialAuto(conn Connection) (context.Context, *ConnectionStat
 // Keepalive, kein Reconnect, erscheint nicht als "verbunden" in der Liste);
 // der Aufrufer schließt den Client selbst.
 // Leeres Passwort = Auto-Auth (Cache, Agent, Schlüssel), sonst Passwort-Auth.
+// Die tatsächliche Anmeldeart steht danach in der Merkliste
+// (ClientAuthMethodOf / LookupClientAuth), z. B. für die Direktübertragung.
 //
 // @param conn - Die Verbindungskonfiguration (Tunnel werden ignoriert)
 // @param password - Passwort oder leer für Auto-Auth
 // @return *ssh.Client - Verbundener SSH-Client
 // @return error - Fehler beim Verbindungsaufbau
-// @date   2026-10-21 19:45
+// @date   2026-12-07 13:45
 func (m *SSHManager) ConnectStandalone(conn Connection, password string) (*ssh.Client, error) {
 	// Kopie ohne Tunnel: dialSSH startet dann keine Port-Weiterleitungen
 	conn.Tunnels = nil
@@ -276,7 +282,9 @@ func autoAuthOrder(conn Connection, agentAvailable bool, keyFiles []string) []st
 // connectAutoDiscover probiert Auth-Methoden einzeln in der Reihenfolge von
 // autoAuthOrder durch (konfigurierter Key -> Agent -> alle Keys aus ~/.ssh/)
 // und gibt die erste erfolgreiche zurück.
-// Liefert auch den Cache-Schlüssel der erfolgreichen Methode.
+// Liefert auch den Cache-Schlüssel der erfolgreichen Methode und bei einer
+// Schlüsseldatei deren öffentlichen Schlüssel (für die Direktübertragung,
+// ssh_agent_restricted_target.go; beim Agent nil).
 // Ein Netzwerkfehler (Ziel nicht erreichbar) bricht sofort ab, statt jede
 // weitere Methode mit eigenem Timeout zu probieren.
 //
@@ -284,9 +292,10 @@ func autoAuthOrder(conn Connection, agentAvailable bool, keyFiles []string) []st
 // @return context.Context - Kontext der neuen Verbindung
 // @return *ConnectionStatus - Verbindungsstatus
 // @return string - Cache-Schlüssel der erfolgreichen Methode
+// @return ssh.PublicKey - Schlüssel der erfolgreichen Schlüsseldatei (Agent: nil)
 // @return error - Fehler wenn keine Methode funktioniert
-// @date   2026-10-28 13:16
-func (m *SSHManager) connectAutoDiscover(conn Connection) (context.Context, *ConnectionStatus, string, error) {
+// @date   2026-12-07 13:45
+func (m *SSHManager) connectAutoDiscover(conn Connection) (context.Context, *ConnectionStatus, string, ssh.PublicKey, error) {
 	// Wurde mindestens ein Verbindungsversuch unternommen?
 	attempted := false
 
@@ -304,6 +313,7 @@ func (m *SSHManager) connectAutoDiscover(conn Connection) (context.Context, *Con
 
 	for _, method := range order {
 		var auth ssh.AuthMethod
+		var pub ssh.PublicKey
 		label := ""
 		if method == authCacheMethodAgent {
 			auth = agentAuth
@@ -316,22 +326,26 @@ func (m *SSHManager) connectAutoDiscover(conn Connection) (context.Context, *Con
 				continue
 			}
 			auth = ssh.PublicKeys(signers...)
+			// Ein Pfad ergibt höchstens einen Schlüssel: gelingt der Versuch,
+			// hat genau dieser Schlüssel angemeldet
+			pub = signers[0].PublicKey()
 			label = "Key " + absPath
 			if method == configuredKey {
 				label = "Konfigurierter Key " + conn.KeyPath
 			}
 		}
 		attempted = true
-		ctx, status, err := m.dialSSH(conn, []ssh.AuthMethod{auth}, InitialConnectTimeout)
+		// Je Versuch genau eine Methode: Agent oder Schlüsseldatei steht fest
+		ctx, status, err := m.dialSSH(conn, []ssh.AuthMethod{auth}, InitialConnectTimeout, clientAuthMethodFromCacheKey(method))
 		if err == nil {
 			m.logger.Info("%s erfolgreich für %s", label, conn.Name)
-			return ctx, status, method, nil
+			return ctx, status, method, pub, nil
 		}
 		m.logger.Info("%s fehlgeschlagen: %v", label, err)
 		// Ziel nicht erreichbar (z.B. PC ausgeschaltet): nicht jede weitere
 		// Methode mit eigenem Timeout probieren, sondern sofort abbrechen
 		if IsNetworkError(err) {
-			return nil, nil, "", err
+			return nil, nil, "", nil, err
 		}
 	}
 	if agentErr != nil {
@@ -345,12 +359,12 @@ func (m *SSHManager) connectAutoDiscover(conn Connection) (context.Context, *Con
 		probe, _, err := dialResolved(context.Background(), m.resolver, m.dialTCP, conn.Host, conn.Port, InitialConnectTimeout)
 		if err != nil {
 			m.logger.Info("%s nicht erreichbar: %v", conn.Name, err)
-			return nil, nil, "", err
+			return nil, nil, "", nil, err
 		}
 		probe.Close()
 	}
 
-	return nil, nil, "", fmt.Errorf("keine SSH-Schlüssel oder Agent verfügbar")
+	return nil, nil, "", nil, fmt.Errorf("keine SSH-Schlüssel oder Agent verfügbar")
 }
 
 // discoverSSHKeys listet alle Dateien aus ~/.ssh/ die wie SSH-Private-Keys
@@ -427,32 +441,106 @@ func looksLikePEMKey(path string) bool {
 
 // buildMethodFromCache erstellt eine ssh.AuthMethod aus einem Cache-Eintrag.
 // Gibt nil zurück wenn die Methode nicht mehr verfügbar ist (z.B. Key-Datei gelöscht).
+// Bei einer Schlüsseldatei kommt zusätzlich deren öffentlicher Schlüssel mit
+// (für die Direktübertragung); beim Agent ist er nil.
 //
 // @param conn   - Verbindungskonfiguration (für Agent-Auth nicht benötigt)
 // @param method - Cache-Schlüssel ("agent" oder "key:/pfad")
 // @return ssh.AuthMethod - Bereitgestellte Auth-Methode oder nil
-// @date   2026-03-23 12:00
-func (m *SSHManager) buildMethodFromCache(conn Connection, method string) ssh.AuthMethod {
+// @return ssh.PublicKey - Schlüssel der Datei oder nil
+// @date   2026-12-04 12:15
+func (m *SSHManager) buildMethodFromCache(conn Connection, method string) (ssh.AuthMethod, ssh.PublicKey) {
 	switch {
 	case method == authCacheMethodAgent:
 		// SSH-Agent erneut verbinden (Socket-Verbindung ist kurzlebig)
 		auth, err := m.getAgentAuth()
 		if err != nil {
-			return nil
+			return nil, nil
 		}
-		return auth
+		return auth, nil
 
 	case strings.HasPrefix(method, authCacheKeyPrefix):
 		// Schlüsseldatei laden (Pfad steht nach dem Präfix)
 		keyPath := method[len(authCacheKeyPrefix):]
 		signers := m.loadKeysFromPaths([]string{keyPath})
 		if len(signers) == 0 {
-			return nil // Datei fehlt oder verschlüsselt
+			return nil, nil // Datei fehlt oder verschlüsselt
 		}
-		return ssh.PublicKeys(signers...)
+		return ssh.PublicKeys(signers...), signers[0].PublicKey()
 	}
 
-	return nil
+	return nil, nil
+}
+
+// recordKeyAuthFromMethod vermerkt für die Direktübertragung, mit welcher
+// Schlüsseldatei eine Verbindung angemeldet wurde (nur "key:<Pfad>" mit
+// bekanntem Schlüssel; Agent und Passwort hinterlassen nichts).
+//
+// @param client - neue Verbindung
+// @param method - Cache-Schlüssel der erfolgreichen Methode
+// @param pub    - öffentlicher Schlüssel der Datei (nil = nichts vermerken)
+// @date   2026-12-04 12:15
+func recordKeyAuthFromMethod(client *ssh.Client, method string, pub ssh.PublicKey) {
+	if pub == nil || !strings.HasPrefix(method, authCacheKeyPrefix) {
+		return
+	}
+	recordClientKeyAuth(client, strings.TrimPrefix(method, authCacheKeyPrefix), pub)
+}
+
+// clientAuthMethodFromCacheKey übersetzt einen Auth-Cache-Schlüssel in die
+// Anmeldeart der Verbindungs-Merkliste: "agent" -> ClientAuthAgent,
+// "key:<Pfad>" -> ClientAuthKeyFile, alles andere -> ClientAuthUnknown.
+//
+// @param method - Cache-Schlüssel der Methode
+// @return ClientAuthMethod - Anmeldeart
+// @date   2026-12-07 13:45
+func clientAuthMethodFromCacheKey(method string) ClientAuthMethod {
+	switch {
+	case method == authCacheMethodAgent:
+		return ClientAuthAgent
+	case strings.HasPrefix(method, authCacheKeyPrefix) && len(method) > len(authCacheKeyPrefix):
+		return ClientAuthKeyFile
+	}
+	return ClientAuthUnknown
+}
+
+// trackedPasswordAuth liefert Passwort-Anmeldung, die in used vermerkt, ob
+// das Passwort wirklich an den Server ging. Nimmt der Server schon die
+// Methode "none" an, bleibt used false (Anmeldeart dann unbekannt).
+//
+// @param password - Passwort (wird nicht kopiert oder gespeichert)
+// @param used     - wird true, sobald der Client das Passwort abfragt
+// @return ssh.AuthMethod - Methode "password"
+// @date   2026-12-07 13:45
+func trackedPasswordAuth(password string, used *atomic.Bool) ssh.AuthMethod {
+	return ssh.PasswordCallback(func() (string, error) {
+		used.Store(true)
+		return password, nil
+	})
+}
+
+// trackedKeyboardInteractiveAuth beantwortet jede Frage mit dem Passwort
+// (Server, die Keyboard-Interactive statt Password nutzen) und vermerkt in
+// used, ob dabei wirklich eine Frage beantwortet wurde. Runden ohne Frage
+// (nur Hinweistext) zählen nicht als Passwort-Anmeldung.
+//
+// @param password - Passwort (wird nicht kopiert oder gespeichert)
+// @param used     - wird true, sobald mindestens eine Frage beantwortet wird
+// @return ssh.AuthMethod - Methode "keyboard-interactive"
+// @date   2026-12-07 13:45
+func trackedKeyboardInteractiveAuth(password string, used *atomic.Bool) ssh.AuthMethod {
+	return ssh.KeyboardInteractive(
+		func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+			answers := make([]string, len(questions))
+			for i := range questions {
+				answers[i] = password
+			}
+			if len(questions) > 0 {
+				used.Store(true)
+			}
+			return answers, nil
+		},
+	)
 }
 
 // ClearAuthCache löscht den Auth-Cache-Eintrag für eine Verbindung manuell.
@@ -483,40 +571,39 @@ func (m *SSHManager) ConnectWithPassword(conn Connection, password string) (*Con
 }
 
 // dialPassword baut eine Verbindung per Passwort (bzw. Keyboard-Interactive)
-// auf, ohne sie im Manager zu registrieren.
+// auf, ohne sie im Manager zu registrieren. Ging das Passwort wirklich an
+// den Server, wird die Verbindung als ClientAuthPassword vermerkt; nahm der
+// Server schon "none" an, bleibt die Anmeldeart unbekannt.
 //
 // @param conn - Die Verbindungskonfiguration
 // @param password - Das eingegebene Passwort
 // @return context.Context - Kontext der Verbindung (Tunnel/Keepalive)
 // @return *ConnectionStatus - Status der aufgebauten Verbindung
 // @return error - Fehler beim Verbindungsaufbau
-// @date   2026-10-21 19:45
+// @date   2026-12-07 13:45
 func (m *SSHManager) dialPassword(conn Connection, password string) (context.Context, *ConnectionStatus, error) {
 	m.logger.Info("Passwort-Verbindung zu %s@%s:%d ...", conn.User, conn.Host, conn.Port)
 
-	var methods []ssh.AuthMethod
+	// Passwort, dann Keyboard-Interactive für Server, die das statt Password
+	// verwenden. Die Callbacks referenzieren password direkt - keine
+	// zusätzliche Kopie im Speicher. Go-Strings sind immutable, daher lässt
+	// sich password selbst nicht clearen; die Closures sind aber nur gültig,
+	// bis der Handshake zurückkehrt.
+	var passwordUsed atomic.Bool
+	methods := []ssh.AuthMethod{
+		trackedPasswordAuth(password, &passwordUsed),
+		trackedKeyboardInteractiveAuth(password, &passwordUsed),
+	}
 
-	// Passwort-Authentifizierung
-	methods = append(methods, ssh.Password(password))
-
-	// Keyboard-Interactive für Server die das statt Password verwenden.
-	// Callback referenziert password direkt – keine zusätzliche Kopie im Speicher.
-	// Go-Strings sind immutable, daher lässt sich password selbst nicht clearen;
-	// die Closure ist aber nur gültig bis ssh.Dial() zurückkehrt.
-	methods = append(methods, ssh.KeyboardInteractive(
-		func(user, instruction string, questions []string, echos []bool) ([]string, error) {
-			answers := make([]string, len(questions))
-			for i := range questions {
-				answers[i] = password
-			}
-			return answers, nil
-		},
-	))
-
-	ctx, status, err := m.dialSSH(conn, methods, InitialConnectTimeout)
+	ctx, status, err := m.dialSSH(conn, methods, InitialConnectTimeout, ClientAuthUnknown)
 	if err != nil {
 		m.logger.Error("Passwort-Verbindung zu %s fehlgeschlagen: %v", conn.Name, err)
 		return nil, nil, err
+	}
+	// Nur Passwort-Methoden im Angebot: wurde das Passwort abgefragt, hat
+	// es die Anmeldung geschafft
+	if passwordUsed.Load() {
+		recordClientAuthMethod(status.SSHClient, ClientAuthPassword)
 	}
 
 	m.logger.Info("Passwort-Verbindung zu %s hergestellt", conn.Name)
@@ -530,7 +617,7 @@ func (m *SSHManager) dialPassword(conn Connection, password string) (context.Con
 // @param password - Passwort oder Key-Passphrase
 // @return *ConnectionStatus - Status der aufgebauten Verbindung
 // @return error - Fehler beim Verbindungsaufbau
-// @date   2026-03-15 00:00
+// @date   2026-12-07 13:45
 func (m *SSHManager) Connect(conn Connection, password string) (*ConnectionStatus, error) {
 	m.logger.Info("Verbinde zu %s@%s:%d ...", conn.User, conn.Host, conn.Port)
 
@@ -540,7 +627,7 @@ func (m *SSHManager) Connect(conn Connection, password string) (*ConnectionStatu
 		return nil, fmt.Errorf("Authentifizierung fehlgeschlagen: %w", err)
 	}
 
-	ctx, status, err := m.dialSSH(conn, authMethods, InitialConnectTimeout)
+	ctx, status, err := m.dialSSH(conn, authMethods, InitialConnectTimeout, legacyClientAuthMethod(conn.AuthType))
 	if err != nil {
 		m.logger.Error("SSH-Verbindung zu %s fehlgeschlagen: %v", conn.Name, err)
 		return nil, fmt.Errorf("SSH-Verbindung zu %s fehlgeschlagen: %w", conn.Name, err)
@@ -551,6 +638,24 @@ func (m *SSHManager) Connect(conn Connection, password string) (*ConnectionStatu
 	return status, nil
 }
 
+// legacyClientAuthMethod liefert die Anmeldeart für Connect (Legacy): Dort
+// steht genau eine Methode im Angebot. Schlüssel -> ClientAuthKeyFile,
+// Agent -> ClientAuthAgent. Passwort bleibt ClientAuthUnknown (fail-safe):
+// ssh.Password verrät nicht, ob der Server das Passwort überhaupt verlangt hat.
+//
+// @param authType - konfigurierte Auth-Art der Verbindung
+// @return ClientAuthMethod - Anmeldeart
+// @date   2026-12-07 13:45
+func legacyClientAuthMethod(authType AuthMethod) ClientAuthMethod {
+	switch authType {
+	case AuthKey:
+		return ClientAuthKeyFile
+	case AuthAgent:
+		return ClientAuthAgent
+	}
+	return ClientAuthUnknown
+}
+
 // dialSSH stellt die eigentliche SSH-TCP-Verbindung her und startet Tunnel.
 // Gibt den Kontext für Keepalive zurück (wird benötigt um Keepalive zu stoppen).
 // Namensauflösung mit DNS-Fallback und TCP-Frist: siehe net_dial.go.
@@ -558,23 +663,38 @@ func (m *SSHManager) Connect(conn Connection, password string) (*ConnectionStatu
 // @param conn - Verbindungskonfiguration
 // @param methods - SSH-Authentifizierungsmethoden
 // @param timeout - Frist für den TCP-Aufbau (5 s beim ersten Verbinden)
+// @param authKind - Anmeldeart, wenn sie schon vor dem Verbinden sicher
+//
+//	feststeht (genau eine Methode); sonst ClientAuthUnknown
+//
 // @return context.Context - Kontext (für Keepalive-Loop)
 // @return *ConnectionStatus - Verbindungsstatus
 // @return error - Fehler beim Verbinden (Netzwerkfehler als *networkError)
-// @date   2026-10-16 10:00
-func (m *SSHManager) dialSSH(conn Connection, methods []ssh.AuthMethod, timeout time.Duration) (context.Context, *ConnectionStatus, error) {
+// @date   2026-12-07 13:45
+func (m *SSHManager) dialSSH(conn Connection, methods []ssh.AuthMethod, timeout time.Duration, authKind ClientAuthMethod) (context.Context, *ConnectionStatus, error) {
 	// Konfiguration erst nach der Namensauflösung bauen: Stammt die Adresse
 	// vom öffentlichen Fallback-DNS, wird keinem unbekannten Host-Key vertraut
+	// Der beim ersten Schlüsseltausch akzeptierte Host-Key wird gemerkt
+	// (Direktübertragung: session-bind muss genau diesen Key nennen)
+	var verifiedHostKey ssh.PublicKey
 	newConfig := func(viaFallback bool) (*ssh.ClientConfig, error) {
 		hostKeyCallback, err := m.getHostKeyCallback(!viaFallback)
 		if err != nil {
 			return nil, fmt.Errorf("HostKey-Prüfung fehlgeschlagen: %w", err)
 		}
 		return &ssh.ClientConfig{
-			User:            conn.User,
-			Auth:            methods,
-			HostKeyCallback: hostKeyCallback,
-			Timeout:         timeout,
+			User: conn.User,
+			Auth: methods,
+			HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+				if err := hostKeyCallback(hostname, remote, key); err != nil {
+					return err
+				}
+				if verifiedHostKey == nil {
+					verifiedHostKey = key
+				}
+				return nil
+			},
+			Timeout: timeout,
 		}, nil
 	}
 
@@ -582,6 +702,8 @@ func (m *SSHManager) dialSSH(conn Connection, methods []ssh.AuthMethod, timeout 
 	if err != nil {
 		return nil, nil, err
 	}
+	recordClientHostKey(client, conn, verifiedHostKey)
+	recordClientAuthMethod(client, authKind)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -1077,9 +1199,12 @@ func (m *SSHManager) keepaliveLoop(ctx context.Context, connID string) {
 // reconnect versucht eine abgebrochene Verbindung wiederherzustellen.
 // Maximal ReconnectMaxRetries Versuche mit ReconnectDelay Pause.
 // Verwendet Auto-Auth (Agent + alle Schlüssel) dann gespeichertes Passwort.
+// Anmeldeart: Auto-Auth bietet eine gemischte Liste an (Agent und Schlüssel
+// in einem Versuch) -> ClientAuthUnknown; das Passwort -> ClientAuthPassword,
+// wenn der Server es wirklich abgefragt hat.
 //
 // @param connID - ID der wiederherzustellenden Verbindung
-// @date   2026-03-15 00:00
+// @date   2026-12-07 13:45
 func (m *SSHManager) reconnect(connID string) {
 	m.mu.Lock()
 	managed, ok := m.connections[connID]
@@ -1130,7 +1255,8 @@ func (m *SSHManager) reconnect(connID string) {
 		var err error
 
 		if len(autoMethods) > 0 {
-			ctx, status, err = m.dialSSH(managed.Config, autoMethods, ReconnectDialTimeout)
+			// Gemischte Liste: welche Methode gewann, ist nicht sicher bestimmbar
+			ctx, status, err = m.dialSSH(managed.Config, autoMethods, ReconnectDialTimeout, ClientAuthUnknown)
 		}
 
 		// Falls Auto fehlschlägt und Passwort bekannt: Passwort versuchen.
@@ -1139,8 +1265,12 @@ func (m *SSHManager) reconnect(connID string) {
 		// und kann bei Disconnect überschrieben werden.
 		if (err != nil || len(autoMethods) == 0) && len(managed.password) > 0 {
 			m.logger.Info("Auto-Reconnect fehlgeschlagen, versuche Passwort...")
-			pwMethods := []ssh.AuthMethod{ssh.Password(string(managed.password))}
-			ctx, status, err = m.dialSSH(managed.Config, pwMethods, ReconnectDialTimeout)
+			var passwordUsed atomic.Bool
+			pwMethods := []ssh.AuthMethod{trackedPasswordAuth(string(managed.password), &passwordUsed)}
+			ctx, status, err = m.dialSSH(managed.Config, pwMethods, ReconnectDialTimeout, ClientAuthUnknown)
+			if err == nil && passwordUsed.Load() {
+				recordClientAuthMethod(status.SSHClient, ClientAuthPassword)
+			}
 		}
 
 		if err != nil {

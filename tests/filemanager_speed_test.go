@@ -172,8 +172,12 @@ func TestCopyIntoExistingDirAsksOnlyForExisting(t *testing.T) {
 	if got, _ := dst.content("/srv/b/viele/datei-017.txt"); got != "Inhalt 17" {
 		t.Errorf("datei-017.txt = %q, erwartet überschrieben", got)
 	}
-	if got := dst.lstats.Load(); got > 1 {
-		t.Errorf("Ziel: %d Lstat-Aufrufe, erwartet höchstens 1", got)
+	// Seit Build 94 prüft der Auflöser jedes wartende Ziel frisch: einmal vor
+	// der Rückfrage und einmal nach der Antwort (das Ziel kann sich in der
+	// Wartezeit ändern). Dazu der eine Lstat des Zielverzeichnisses - nie ein
+	// Lstat pro kopierter Datei.
+	if got, limit := dst.lstats.Load(), int64(1+2*len(conflicts)); got > limit {
+		t.Errorf("Ziel: %d Lstat-Aufrufe, erwartet höchstens %d (1 + 2 je Rückfrage)", got, limit)
 	}
 }
 

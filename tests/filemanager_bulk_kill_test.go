@@ -14,7 +14,7 @@
 // Quelltexttest, der die festen Zahlen und Befehlstexte festhält.
 //
 // @author Kurt Ingwer
-// @date   2026-11-30 13:03
+// @date   2026-12-08 22:40
 package main
 
 import (
@@ -36,8 +36,9 @@ import (
 // mit Signal KILL. Ganzer Weg: Beim Löschen schickt der Server nur im Modus (a)
 // einen rm (Vorab-Lauf und echter Lauf), sonst nichts, und der Baum ist in jedem
 // Modus weg; beim Kopieren legt in jedem Modus EIN mkdir-Befehl die
-// Verzeichnisse an. Die KILL-Prüfung läuft je Verbindung genau einmal, und das
-// Protokoll nennt den Grund genau einmal.
+// Verzeichnisse an. Die KILL-Prüfung läuft je Verbindung genau einmal (je
+// Verbindung nur EINE Prüfung; bei ignoriertem Signal mit zwei Versuchen,
+// Fix 2026-12-08), und das Protokoll nennt den Grund genau einmal.
 func TestSFTPFSBulkKillProbeModes(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -108,8 +109,15 @@ func TestSFTPFSBulkKillProbeModes(t *testing.T) {
 				t.Errorf("mkdir-Aufrufe = %d, erwartet 1 (in jedem Modus)", got)
 			}
 			assertRealTree(t, c.name, filepath.Join(b.win, "ziel", "baum"), rels)
-			if n := b.srv.killProbeCount.Load(); n != 1 {
-				t.Errorf("%d KILL-Prüfungen, erwartet 1", n)
+			// Fix 2026-12-08: Ein Server, der das Signal ohne Wirkung lässt, bekommt
+			// einen zweiten Versuch (bulkKillProbeAttempts); jede eindeutige Antwort
+			// (alle anderen Modi) wird nicht wiederholt
+			wantKill := int32(1)
+			if c.mode == sftpKillIgnore {
+				wantKill = 2
+			}
+			if n := b.srv.killProbeCount.Load(); n != wantKill {
+				t.Errorf("%d KILL-Prüfungen, erwartet %d", n, wantKill)
 			}
 			if n := b.srv.probeCount.Load(); n != 1 {
 				t.Errorf("%d Prüfungen, erwartet 1", n)
@@ -141,8 +149,9 @@ func TestSFTPFSBulkKillProbeLogOncePerConnection(t *testing.T) {
 	if n := len(b.srv.bulkRunsOf(bulkRemoveCommand)); n != 0 {
 		t.Errorf("%d rm-Aufrufe trotz fehlgeschlagener KILL-Prüfung", n)
 	}
-	if n := b.srv.killProbeCount.Load(); n != 1 {
-		t.Errorf("%d KILL-Prüfungen, erwartet 1", n)
+	// Signal ignoriert: beide Versuche der KILL-Prüfung, aber nur EINE Logzeile
+	if n := b.srv.killProbeCount.Load(); n != 2 {
+		t.Errorf("%d KILL-Prüfungen, erwartet 2 (zwei Versuche bei ignoriertem Signal)", n)
 	}
 }
 

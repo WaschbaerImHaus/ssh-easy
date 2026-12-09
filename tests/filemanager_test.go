@@ -217,7 +217,7 @@ func runCmd(t *testing.T, m AppModel, cmd tea.Cmd) AppModel {
 func isFileManagerMsg(msg tea.Msg) bool {
 	switch msg.(type) {
 	case fmConnectedMsg, fmDirLoadedMsg, fmCopyEventMsg, fmViewLoadedMsg, fmOpenExternalMsg, fmEditLoadedMsg, fmEditSavedMsg,
-		fmDeleteEventMsg, fmMkdirDoneMsg, fmKeyDeployedMsg:
+		fmDeleteEventMsg, fmMkdirDoneMsg, fmKeyDeployedMsg, fmDirectCheckedMsg:
 		return true
 	}
 	return false

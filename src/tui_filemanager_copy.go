@@ -10,12 +10,23 @@
 //  3. Rückfrage, wenn ein Ziel schon existiert (j/n/a/k/u/g, Esc)
 //
 // Das eigentliche Kopieren läuft als Goroutine (runCopy, filemanager_copy.go)
-// und meldet sich über einen Kanal. Es wartet immer genau ein Kommando
-// (waitCopyEvent) auf die nächste Meldung - bei einer Rückfrage erst nach
-// der Antwort, weil die Kopie bis dahin ruht.
+// und meldet sich über einen Kanal. Es wartet höchstens ein Kommando
+// (waitCopyEvent) auf die nächste Meldung.
+//
+// Rückfrage ohne Stillstand (Build 94, filemanager_conflict.go): Während die
+// Rückfrage offen ist, kopiert runCopy im Hintergrund weiter. Am Kanal
+// wartet dann KEIN Kommando (sonst gäbe es nach der Antwort zwei Leser, und
+// Testhelfer, die Kommandos synchron ausführen, blieben hängen). Stattdessen
+// holt ein Zeitgeber (fmCopyRefreshMsg, alle fmCopyQuestionRefresh) den
+// Stand aus copyProgressBox; die Rückfrage zeigt ihn mit Balken und der
+// Zahl weiterer Rückfragen. Nach der Antwort übernimmt wieder waitCopyEvent.
+//
+// Der Fortschritt nennt den Weg der Daten („über lokal“ / „über remote“,
+// Build 94). Vor dem Start prüft fmStartCopy den Direktweg
+// (tui_filemanager_direct.go): Wartedialog, Risikohinweis.
 //
 // @author Kurt Ingwer
-// @date   2026-12-01 20:50
+// @date   2026-12-08 16:15
 package main
 
 import (
@@ -24,6 +35,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -67,6 +79,11 @@ const (
 	// ("+" / "-", Build 93)
 	fmDialogSelectGroup
 	fmDialogUnselectGroup
+	// fmDialogDirectCheck - Vorprüfung der Direktübertragung läuft (Build 94,
+	// tui_filemanager_direct.go)
+	fmDialogDirectCheck
+	// fmDialogDirectRisk - Risikohinweis vor der Direktübertragung (j/y, n, q/Esc)
+	fmDialogDirectRisk
 )
 
 // Höchstbreite der Dialoge in Zeichen
@@ -76,6 +93,45 @@ const fmDialogMaxWidth = 64
 type fmCopyEventMsg struct {
 	session int
 	event   copyEvent
+}
+
+// fmCopyQuestionRefresh - so oft holt die offene Rückfrage den Fortschritt
+// des weiterlaufenden Kopierens ab (Variable, damit Tests sie ändern können)
+var fmCopyQuestionRefresh = 200 * time.Millisecond
+
+// fmCopyRefreshMsg ist der Zeitgeber der offenen Rückfrage (Build 94). Er
+// trägt Sitzung und Nummer der Rückfrage; ältere Zeitgeber verfallen.
+type fmCopyRefreshMsg struct {
+	session  int
+	question int
+}
+
+// applyFM übernimmt den Fortschritt aus copyProgressBox, solange genau diese
+// Rückfrage offen ist, und stellt den nächsten Zeitgeber. Sonst (Antwort
+// gegeben, Datei-Manager zu, neue Rückfrage) endet die Kette.
+//
+// @param m - Modell
+// @return tea.Model - Modell mit aktuellem Fortschritt
+// @return tea.Cmd - nächster Zeitgeber oder nil
+// @date   2026-12-07 12:56
+func (msg fmCopyRefreshMsg) applyFM(m AppModel) (tea.Model, tea.Cmd) {
+	if m.state != ViewFileManager || msg.session != m.fm.session ||
+		m.fm.dialog != fmDialogOverwrite || msg.question != m.fm.copy.question {
+		return m, nil
+	}
+	if p, ok := m.fm.copy.progressBox.load(); ok {
+		m.fm.copy.copyProgress = p
+	}
+	return m, m.fmCopyRefreshCmd()
+}
+
+// fmCopyRefreshCmd stellt den Zeitgeber der offenen Rückfrage.
+//
+// @return tea.Cmd - liefert nach fmCopyQuestionRefresh ein fmCopyRefreshMsg
+// @date   2026-12-07 12:56
+func (m AppModel) fmCopyRefreshCmd() tea.Cmd {
+	msg := fmCopyRefreshMsg{session: m.fm.session, question: m.fm.copy.question}
+	return tea.Tick(fmCopyQuestionRefresh, func(time.Time) tea.Msg { return msg })
 }
 
 // fmCopyState ist der Zustand eines Kopiervorgangs in der Oberfläche.
@@ -90,10 +146,24 @@ type fmCopyState struct {
 	// Offene Rückfrage
 	conflictPath string
 	conflictInfo copyConflictInfo
+	// Nummer der Rückfrage (Build 94): Zeitgeber älterer Rückfragen verfallen
+	question int
+	// Esc im Fortschritt gedrückt (Build 94): Eine Rückfrage, die sich mit dem
+	// Abbruch kreuzt, wird ohne Dialog mit "abbrechen" beantwortet
+	cancelling bool
+	// Letzter Fortschritt zum Abholen während einer Rückfrage (Build 94)
+	progressBox *copyProgressBox
 	// Abbruch, Ereignis- und Antwortkanal der laufenden Kopie
 	cancel  context.CancelFunc
 	events  chan copyEvent
 	answers chan copyConflictAnswer
+	// Direktübertragung (Build 94, tui_filemanager_direct.go): Nummer und
+	// Abbruch der laufenden Vorprüfung, Plan bis zur Antwort im
+	// Risikohinweis, Grund, warum über lokal kopiert wird
+	directCheck  int
+	directCancel context.CancelFunc
+	directPlan   *directPlan
+	directReason directReason
 }
 
 // fmSelection liefert die zu bearbeitenden Namen des aktiven Fensters:
@@ -146,19 +216,22 @@ func (m AppModel) fmOpenCopyConfirm(move bool) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// fmStartCopy startet den Kopiervorgang im Hintergrund.
+// fmLaunchCopy startet den Kopiervorgang im Hintergrund (Build 94: nach
+// der Vorprüfung des Direktwegs, fmStartCopy in tui_filemanager_direct.go).
 //
+// @param plan - Plan der Direktübertragung (nil = alles über lokal)
 // @return tea.Model - Modell mit Fortschrittsdialog
 // @return tea.Cmd - wartet auf die erste Meldung
-// @date   2026-11-15 15:03
-func (m AppModel) fmStartCopy() (tea.Model, tea.Cmd) {
+// @date   2026-12-07 13:20
+func (m AppModel) fmLaunchCopy(plan *directPlan) (tea.Model, tea.Cmd) {
 	src := m.fm.panels[m.fm.copy.source]
 	dst := m.fm.panels[1-m.fm.copy.source]
 	ctx, cancel := context.WithCancel(context.Background())
 	m.fm.copy.cancel = cancel
 	m.fm.copy.events = make(chan copyEvent, 64)
 	m.fm.copy.answers = make(chan copyConflictAnswer, 1)
-	m.fm.copy.copyProgress = copyProgress{scanning: true}
+	m.fm.copy.copyProgress = copyProgress{scanning: true, route: transferRouteFor(src.fs, dst.fs)}
+	m.fm.copy.progressBox = &copyProgressBox{}
 	sameHost := fmSameHost(src.conn, dst.conn)
 	req := copyRequest{
 		src: src.fs, dst: dst.fs,
@@ -175,6 +248,10 @@ func (m AppModel) fmStartCopy() (tea.Model, tea.Cmd) {
 		// nur Symlinks innerhalb des kopierten Verzeichnisses
 		markDownloads: fmShouldMarkDownloads(src.fs, dst.fs),
 		safeLinksOnly: fmUntrustedToLocal(src.fs, dst.fs),
+		// Fortschritt für die Anzeige während einer Rückfrage (Build 94)
+		progressBox: m.fm.copy.progressBox,
+		// Direktübertragung (Build 94); runCopy räumt den Plan auf
+		direct: plan,
 	}
 	// Entfernte liegen gebliebene Temp-Dateien ins Log (Build 82)
 	if m.sshManager != nil && m.sshManager.logger != nil {
@@ -226,12 +303,16 @@ func (m AppModel) waitCopyEvent() tea.Cmd {
 	}
 }
 
-// handleFMCopyEvent verarbeitet eine Meldung des Kopiervorgangs.
+// handleFMCopyEvent verarbeitet eine Meldung des Kopiervorgangs. Bei einer
+// Rückfrage endet das Warten am Kanal; bis zur Antwort holt ein Zeitgeber
+// den weiterlaufenden Fortschritt (Build 94). Fortschrittsmeldungen, die
+// älter sind als der angezeigte Stand (copyProgress.seq), werden verworfen
+// (2026-12-08).
 //
 // @param msg - Meldung
 // @return tea.Model - Aktualisiertes Modell
-// @return tea.Cmd - nächstes Warten bzw. Neuladen des Zielfensters
-// @date   2026-10-21 21:03
+// @return tea.Cmd - nächstes Warten, Zeitgeber bzw. Neuladen des Zielfensters
+// @date   2026-12-08 11:26
 func (m AppModel) handleFMCopyEvent(msg fmCopyEventMsg) (tea.Model, tea.Cmd) {
 	if msg.session != m.fm.session || m.state != ViewFileManager {
 		return m, nil
@@ -239,13 +320,28 @@ func (m AppModel) handleFMCopyEvent(msg fmCopyEventMsg) (tea.Model, tea.Cmd) {
 	event := msg.event
 	switch {
 	case event.progress != nil:
-		m.fm.copy.copyProgress = *event.progress
+		// Ältere Stände verwerfen (2026-12-08): Während einer Rückfrage
+		// kam der Stand aus copyProgressBox, im Kanal warten danach noch
+		// ältere Meldungen - sonst spränge der Balken zurück
+		if event.progress.seq >= m.fm.copy.copyProgress.seq {
+			m.fm.copy.copyProgress = *event.progress
+		}
 		return m, m.waitCopyEvent()
 	case event.conflict != "":
+		if m.fm.copy.cancelling {
+			// Rückfrage kreuzte sich mit Esc: nicht mehr anzeigen, der
+			// Vorgang meldet sich gleich mit "abgebrochen" (nie blockieren)
+			select {
+			case m.fm.copy.answers <- copyAnswerAbort:
+			default:
+			}
+			return m, m.waitCopyEvent()
+		}
 		m.fm.dialog = fmDialogOverwrite
 		m.fm.copy.conflictPath = event.conflict
 		m.fm.copy.conflictInfo = event.conflictInfo
-		return m, nil
+		m.fm.copy.question++
+		return m, m.fmCopyRefreshCmd()
 	case event.result != nil:
 		return m.fmFinishCopy(*event.result)
 	}
@@ -256,11 +352,13 @@ func (m AppModel) handleFMCopyEvent(msg fmCopyEventMsg) (tea.Model, tea.Cmd) {
 // Zielfenster neu ein. Beim Kopieren wird die Markierung vollständig
 // kopierter Einträge aufgehoben; beim Verschieben wird auch die Quelle neu
 // gelesen, nicht vollständig verschobene Einträge bleiben markiert.
+// Konnte das Ziel Zeit/Rechte nicht setzen, hängt ein Hinweis mit der
+// Anzahl an (attrFailures, seit 2026-12-08; auch nach Abbruch).
 //
 // @param result - Ergebnis
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Neuladen der Fenster
-// @date   2026-11-15 15:00
+// @date   2026-12-08 11:26
 func (m AppModel) fmFinishCopy(result copyResult) (tea.Model, tea.Cmd) {
 	if m.fm.copy.cancel != nil {
 		m.fm.copy.cancel()
@@ -273,6 +371,11 @@ func (m AppModel) fmFinishCopy(result copyResult) (tea.Model, tea.Cmd) {
 	switch {
 	case result.cancelled:
 		m.fm.message = m.tr(cancelled)
+		if result.directInterrupted {
+			// Esc während rsync (Build 94): ehrlich sagen, dass schon
+			// Übertragenes am Ziel liegt (gezählt wird nicht)
+			m.fm.message += " · " + m.tr(txtFMDirectCancelledKept)
+		}
 	case len(result.failures) > 0:
 		m.fm.message = fmt.Sprintf(m.tr(errorsText), len(result.failures), m.fmDescribeFailure(result.failures[0]))
 	case m.fm.copy.move && result.renamed > 0:
@@ -286,6 +389,15 @@ func (m AppModel) fmFinishCopy(result copyResult) (tea.Model, tea.Cmd) {
 		}
 	default:
 		m.fm.message = fmt.Sprintf(m.tr(doneText), result.files, formatSizeWithUnit(result.bytes))
+	}
+	if !result.cancelled {
+		// Anteile je Weg und Grund für „über lokal“ (Build 94)
+		m.fm.message += m.fmDirectSummary(result)
+	}
+	if result.attrFailures > 0 {
+		// Zeit/Rechte vom Ziel verweigert (Bugfix 2026-12-08): kein
+		// Fehler, die Daten sind kopiert - aber nicht mehr still
+		m.fm.message += " · " + fmt.Sprintf(m.tr(txtFMCopyAttrFailed), result.attrFailures)
 	}
 
 	// Zielfenster neu einlesen, Cursor auf dem bisherigen Eintrag lassen
@@ -351,7 +463,7 @@ func (m AppModel) fmDescribeFailure(f copyFailure) string {
 // @param msg - Tastendruck
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folgekommando
-// @date   2026-12-01 20:50
+// @date   2026-12-07 12:56
 func (m AppModel) handleFMDialogKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	switch m.fm.dialog {
@@ -365,6 +477,8 @@ func (m AppModel) handleFMDialogKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleFMDeleteKeys(key)
 	case fmDialogTheme, fmDialogExtensions, fmDialogExtRisk, fmDialogExtDelete:
 		return m.handleFMOptionKeys(msg)
+	case fmDialogDirectCheck, fmDialogDirectRisk:
+		return m.handleFMDirectKeys(key)
 	case fmDialogCopyConfirm:
 		switch key {
 		case "enter":
@@ -376,6 +490,7 @@ func (m AppModel) handleFMDialogKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if key == "esc" && m.fm.copy.cancel != nil {
 			// Die Kopie meldet sich mit "abgebrochen" zurück; das wartende
 			// Kommando holt diese Meldung ab
+			m.fm.copy.cancelling = true
 			m.fm.copy.cancel()
 		}
 	case fmDialogOverwrite:
@@ -397,6 +512,8 @@ func (m AppModel) handleFMDialogKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.fm.copy.cancel()
 		}
 		m.fm.dialog = fmDialogCopying
+		// Während der Rückfrage wartete niemand am Kanal: jetzt wieder genau
+		// ein Kommando (der Zeitgeber verfällt, weil der Dialog zu ist)
 		return m, m.waitCopyEvent()
 	}
 	return m, nil
@@ -410,7 +527,7 @@ func (m AppModel) handleFMDialogKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // @return string - Titel
 // @return []string - Inhalt (je Zeile höchstens inner breit)
 // @return string - Tastenhilfe (wird umbrochen)
-// @date   2026-12-01 20:50
+// @date   2026-12-08 16:15
 func (m AppModel) fmDialogLines(inner int) (string, []string, string) {
 	c := m.fm.copy
 	title, confirmOne, confirmMany, confirmHelp := txtFMCopyTitle, txtFMCopyConfirmOne, txtFMCopyConfirmMany, txtFMConfirmHelp
@@ -426,6 +543,8 @@ func (m AppModel) fmDialogLines(inner int) (string, []string, string) {
 		return m.fmReconnectDialogLines(inner)
 	case fmDialogFilter, fmDialogSelectGroup, fmDialogUnselectGroup:
 		return m.fmPatternDialogLines(inner)
+	case fmDialogDirectCheck, fmDialogDirectRisk:
+		return m.fmDirectDialogLines(inner)
 	case fmDialogCopyConfirm:
 		target := m.fm.panels[1-c.source].title()
 		text := fmt.Sprintf(m.tr(confirmMany), len(c.names), target)
@@ -446,16 +565,22 @@ func (m AppModel) fmDialogLines(inner int) (string, []string, string) {
 				progressBar(int64(p.removedDirs), int64(p.removeTotal), max(inner-5, 0))+fmt.Sprintf(" %3d%%", fmPercent(int64(p.removedDirs), int64(p.removeTotal))))
 			return m.tr(title), lines, m.tr(txtFMCancelHelp)
 		}
-		done, total := p.doneBytes, p.totalBytes
-		if total == 0 {
-			done, total = int64(p.doneFiles), int64(p.totalFiles)
+		if p.verifying {
+			// Gegenprobe des Direktwegs (2026-12-08): Weg, geprüfte von
+			// gesamten Verzeichnissen, Balken - sonst stünde der Dialog bei
+			// 30.000 Verzeichnissen bis zu einer Minute still auf 100 %
+			lines := append(m.fmRouteLines(p.route, inner), wrapText(fmt.Sprintf(m.tr(txtFMDirectVerifying), p.verifiedDirs, p.verifyTotal), inner)...)
+			lines = append(lines, progressBar(int64(p.verifiedDirs), int64(p.verifyTotal), max(inner-5, 0))+fmt.Sprintf(" %3d%%", fmPercent(int64(p.verifiedDirs), int64(p.verifyTotal))))
+			return m.tr(title), lines, m.tr(txtFMCancelHelp)
 		}
-		percent := fmPercent(done, total)
-		lines := []string{
-			fitWidthLeft(sanitizeFileName(p.current), inner),
-			fmt.Sprintf(m.tr(txtFMCopyProgress), p.doneFiles, p.totalFiles, formatSizeWithUnit(p.doneBytes), formatSizeWithUnit(p.totalBytes)),
-			progressBar(done, total, max(inner-5, 0)) + fmt.Sprintf(" %3d%%", percent),
+		// Weg der Daten (Build 94), darunter laufende Datei (bzw. „Server
+		// erstellt die Dateiliste“), Zähler, Balken
+		current := fitWidthLeft(sanitizeFileName(p.current), inner)
+		if p.listing && p.current == "" {
+			current = fitWidthLeft(m.tr(txtFMCopyRouteListing), inner)
 		}
+		lines := append(m.fmRouteLines(p.route, inner), current)
+		lines = append(lines, m.fmProgressLines(p, inner)...)
 		return m.tr(title), lines, m.tr(txtFMCancelHelp)
 	case fmDialogOverwrite:
 		lines := wrapText(sanitizeFileName(c.conflictPath), inner)
@@ -473,9 +598,61 @@ func (m AppModel) fmDialogLines(inner int) (string, []string, string) {
 			fitWidth(srcLabel, labelWidth)+" "+fitRight(srcSize, sizeWidth)+"  "+formatFMTime(info.srcTime),
 			fitWidth(dstLabel, labelWidth)+" "+fitRight(dstSize, sizeWidth)+"  "+formatFMTime(info.dstTime),
 		)
-		return m.tr(txtFMOverwriteTitle), lines, m.tr(txtFMOverwriteHelp)
+		// Im Hintergrund wird weiterkopiert (Build 94): Stand und Zahl der
+		// danach wartenden Rückfragen - aber nur, wenn der Kasten samt
+		// Tastenhilfe dann noch auf den Bildschirm passt (die Tasten sind
+		// wichtiger; renderDialogBoxWith kürzt sonst ausgerechnet die Hilfe)
+		help := m.tr(txtFMOverwriteHelp)
+		extra := append([]string{""}, m.fmProgressLines(c.copyProgress, inner)...)
+		if n := c.copyProgress.queuedConflicts; n > 0 {
+			extra = append(extra, wrapText(fmt.Sprintf(m.tr(txtFMOverwriteQueued), n), inner)...)
+		}
+		// Rahmen oben/unten, Inhalt, Leerzeile vor der Hilfe, Hilfe
+		needed := 2 + len(lines) + len(extra) + 1 + len(wrapHelp(help, inner))
+		if m.termHeight <= 0 || needed <= m.termHeight {
+			lines = append(lines, extra...)
+		}
+		return m.tr(txtFMOverwriteTitle), lines, help
 	}
 	return "", nil, ""
+}
+
+// fmProgressLines liefert Zählerzeile und Balken des Kopierfortschritts
+// (Fortschrittsdialog und Rückfrage, Build 94).
+//
+// @param p - Stand
+// @param inner - Innenbreite des Dialogs
+// @return []string - zwei Zeilen
+// @date   2026-12-07 12:56
+func (m AppModel) fmProgressLines(p copyProgress, inner int) []string {
+	done, total := p.doneBytes, p.totalBytes
+	if total == 0 {
+		done, total = int64(p.doneFiles), int64(p.totalFiles)
+	}
+	return []string{
+		fmt.Sprintf(m.tr(txtFMCopyProgress), p.doneFiles, p.totalFiles, formatSizeWithUnit(p.doneBytes), formatSizeWithUnit(p.totalBytes)),
+		progressBar(done, total, max(inner-5, 0)) + fmt.Sprintf(" %3d%%", fmPercent(done, total)),
+	}
+}
+
+// fmRouteLines liefert die Zeile(n) „Weg: …“ des Fortschritts (Build 94);
+// ohne Weg (Lokal -> Lokal) keine. Über lokal zwischen zwei Servern folgt
+// der kurze Grund, warum nicht direkt (fmDirectReasonLines).
+//
+// @param route - Weg der Daten
+// @param inner - Innenbreite des Dialogs
+// @return []string - umbrochener Text oder nil
+// @date   2026-12-07 13:20
+func (m AppModel) fmRouteLines(route copyRoute, inner int) []string {
+	switch route {
+	case copyRouteLocal:
+		return append(wrapText(m.tr(txtFMCopyRouteLocal), inner), m.fmDirectReasonLines(m.fm.copy.directReason, inner)...)
+	case copyRouteRemote:
+		return wrapText(m.tr(txtFMCopyRouteRemote), inner)
+	case copyRouteServer:
+		return wrapText(m.tr(txtFMCopyRouteServer), inner)
+	}
+	return nil
 }
 
 // fmPercent liefert den Anteil done/total in Prozent (0-100; total 0 = 100).
@@ -504,7 +681,7 @@ func (m AppModel) renderFMDialogBox(st fmStyles, width, height int) ([]string, i
 	boxWidth := dialogBoxWidth(width)
 	inner := max(boxWidth-4, 1)
 	title, content, help := m.fmDialogLines(inner)
-	if m.fm.dialog == fmDialogExtRisk {
+	if m.fm.dialog == fmDialogExtRisk || m.fm.dialog == fmDialogDirectRisk {
 		// Warnung: Kasten in der Meldungsfarbe (klassisch weiß auf rot)
 		return renderDialogBoxWith(st.message, st.message, boxWidth, height, title, content, help), boxWidth
 	}

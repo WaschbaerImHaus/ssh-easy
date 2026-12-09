@@ -2,6 +2,70 @@
 
 ## Offen
 
+### Direktweg Server 1 → Server 2: Freigabe des Schlüssels während der Übertragung (akzeptiertes Risiko)
+
+**Dateien:** `src/filemanager_direct.go`, `src/filemanager_direct_run.go`, `src/filemanager_direct_exec.go`, `src/filemanager_copy.go` (`finishDirectLevel`), `src/ssh_agent_restricted*.go`, `src/tui_filemanager_direct.go`
+**Schweregrad:** MITTEL (nur nach ausdrücklicher Bestätigung j/y bei jedem Start)
+
+Für die Direktübertragung (Build 94) baut Server 1 selbst die Verbindung zu Server 2 auf und
+meldet sich über den eingeschränkten Agenten von ssh-easy an. Ab „j“/„y“ im Risikohinweis bis
+zum Ende der Anmeldung von rsync (Freigabe wird nach der ersten Ausgabe geschlossen) gilt:
+Root oder ein Programm des eigenen Kontos auf Server 1 kann den weitergereichten Agent-Socket
+nutzen. Der Agent signiert nur nach session-bind an genau den Host-Key von Server 2, nur
+Anmeldeanfragen für den Benutzer von Server 2 und höchstens zwei Unterschriften je Freigabe
+(Probeverbindung und rsync haben je eine eigene, kurzlebige Freigabe). Wer damit früher als
+rsync zum Zug kommt, ist aber als dieser Benutzer bei Server 2 angemeldet und kann sich dort
+dauerhaften Zugang einrichten (z. B. eigenen Schlüssel in `authorized_keys`). Das lässt sich
+technisch nicht verhindern, solange Server 1 sich selbst anmelden soll.
+
+**Maßnahme:** Nutzerentscheidung (Plan Build 94, „ok, mach so“): Risikohinweis vor JEDEM
+Start, nur j/y startet direkt, „n“ geht über diesen PC, q/Esc bricht ab, Enter bewirkt nichts.
+Seit dem Sicherheitsfix vom 2026-12-08 bekommt Server 1 VOR dieser Bestätigung keine Freigabe
+mehr (vorher lief die Probeverbindung schon in der Vorprüfung), und der Hinweis nennt das
+Risiko des dauerhaften Zugangs ausdrücklich, mit Quelle, Benutzer und Ziel. Gleiches Konto
+(Kopie auf dem Server selbst) braucht keinen Agenten und keinen Hinweis.
+
+**Restrisiko geteilte Fensterverbindung (NIEDRIG):** Kann ssh-easy keine eigene zweite
+Verbindung zu Server 1 ohne Passwort aufbauen (Fenster per Passwort angemeldet), nutzt der
+Direktweg die Verbindung des Quellfensters mit. sshd nimmt die Agent-Weiterleitung nur einmal
+je Verbindung an; der Agent-Socket (`SSH_AUTH_SOCK`) bleibt auf Server 1 deshalb bis zum
+Schließen des Fensters bzw. des Datei-Managers bestehen. Außerhalb einer aktiven Freigabe lehnt
+der Router (`agentForwardRouter.handle`) jeden Agent-Kanal ab, der Socket liefert dann nichts;
+das Risiko beschränkt sich also auf dieselben Zeitfenster wie oben. Ein vorhandener Socket
+zeigt Programmen auf Server 1 aber, dass ssh-easy dort Agenten weiterreicht.
+
+**Restrisiko Unicode-Normalisierung am Ziel (NIEDRIG):** Geschwister, die sich nur in
+Groß-/Kleinschreibung oder Punkten/Leerzeichen am Ende unterscheiden (`looseTargetKey`), laufen
+seit dem 2026-12-08 über lokal. Namen, die erst ein normalisierendes Dateisystem auf Server 2
+gleichsetzt (NFC/NFD, z. B. ZFS mit `normalization=formD` oder ein CIFS-Einhängepunkt), erkennt
+diese Regel nicht; die Gegenprobe vergleicht nur Typ und Größe. Beim Verschieben könnte dann
+eine Quelle gelöscht werden, deren Inhalt am Ziel durch ihr Geschwister ersetzt wurde. Auf
+üblichen Linux-Servern (ext4, xfs, btrfs) tritt das nicht auf.
+
+**Restrisiko Austausch des obersten Verzeichnisses (NIEDRIG, seit 2026-12-08):** ssh-easy
+legt jedes oberste Verzeichnis des Direktwegs vor rsync selbst exklusiv an (`claimDirectTops`)
+und prüft es vor dem Nachsetzen von Zeit/Rechten, vor dem Löschen der Quelle (F6) und vor jeder
+Ebene von `finishDirs` frisch per Lstat (echtes Verzeichnis, eigene UID, kein Schreibrecht für
+Gruppe/Andere); die Gegenprobe verwirft Einträge mit fremdem Besitzer. SFTP kennt aber kein
+`openat()`/`O_NOFOLLOW`: Wer im Zielverzeichnis schreiben darf (gruppenbeschreibbar ohne
+Sticky-Bit), kann das Verzeichnis zwischen Prüfung und SFTP-setstat bzw. zwischen dem Anlegen
+und dem Start von rsync umbenennen und ein eigenes hinlegen (z. B. in einer Schleife hin und
+her). Dann kann (a) ein setstat einem untergeschobenen Symlink folgen und Rechte einer eigenen
+Datei auf die der Quelle setzen, oder (b) rsync in das fremde Verzeichnis schreiben; die
+Gegenprobe erkennt das danach (fremder Besitzer), der Eintrag läuft über lokal, bei F6 bleibt
+die Quelle. Das Zeitfenster ist je oberstem Verzeichnis eine Rundreise bzw. eine Ebene von
+`finishDirs`. Gleiches Restrisiko wie beim Weg über lokal („Austausch eines Verzeichnisses
+während des Kopierens“). Eine vollständige Lösung für die Rechte wäre setstat über ein Handle
+(SFTP open + fstat-Vergleich + fsetstat); dafür müsste `remoteFS` erweitert werden.
+Nicht betroffen: root auf Server 2 (kann ohnehin alles). Server, deren SFTP-Konto ein anderes
+ist als das von rsync (z. B. sftp-server per sudo), bekommen keinen Direktweg mehr für
+Verzeichnisse: rsync kann in das von SFTP angelegte Verzeichnis nicht schreiben bzw. die
+Gegenprobe sieht einen anderen Besitzer, alles läuft über lokal (fail-closed, kein
+Datenverlust).
+
+**Kein Restrisiko mehr – Musterzeichen im Zielpfad:** Ein Zielpfad mit `*`, `?`, `[` oder `\`
+geht beim Weg Server 1 → Server 2 nie direkt (`validDirectRemoteTarget`), sondern über lokal.
+
 ### Datei-Manager: Austausch eines Verzeichnisses während des Kopierens (Restrisiko)
 
 **Dateien:** `src/filemanager_copy.go`, `src/filemanager_dirbatch.go`

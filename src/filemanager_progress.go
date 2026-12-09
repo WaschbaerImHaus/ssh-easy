@@ -21,13 +21,113 @@
 // Stand stehen. Vor dem Ergebnis schließt closeProgress die Meldungen mit
 // dem Endstand ab.
 //
+// Build 94:
+//   - Weg der Daten (copyProgress.route): „über lokal“ = die Daten laufen
+//     über diesen PC (jede Übertragung mit Server-Beteiligung). Lokal ->
+//     Lokal zeigt keinen Weg: Es ist keine Leitung beteiligt, und die
+//     Auswahl bietet „Lokaler PC“ ohnehin nie auf beiden Seiten an. Der
+//     Direktweg (T4, runDirect) setzt „über remote“ (copyRouteRemote bzw.
+//     copyRouteServer); beim Wechsel (Teil-Rückfall: vorhandene Ziele,
+//     Abweichungen der Gegenprobe) wechselt die Anzeige per setRoute mit.
+//   - copyProgressBox: Während eine Rückfrage offen ist, liest die
+//     Oberfläche den Stand von dort (kein zweiter Leser am Ereigniskanal).
+//   - copyProgress.queuedConflicts: so viele Rückfragen warten noch.
+//   - copyProgress.seq (2026-12-08): laufende Nummer jeder Meldung; die
+//     Oberfläche verwirft Meldungen, die älter sind als ihr Stand (nach
+//     einer Rückfrage liegen im Kanal noch alte Stände).
+//
 // @author Kurt Ingwer
-// @date   2026-12-01 16:05
+// @date   2026-12-08 11:26
 package main
 
 import (
+	"sync"
 	"time"
 )
+
+// copyRoute ist der Weg, den die Daten nehmen (Anzeige im Fortschritt).
+type copyRoute int
+
+const (
+	// copyRouteNone - kein Weg angezeigt (Lokal -> Lokal)
+	copyRouteNone copyRoute = iota
+	// copyRouteLocal - „über lokal“: lesen von der Quelle, schreiben aufs
+	// Ziel, alles über diesen PC (bisheriger Weg)
+	copyRouteLocal
+	// copyRouteRemote - „über remote“: Server 1 schickt per rsync direkt an
+	// Server 2 (Direktübertragung, filemanager_direct_run.go)
+	copyRouteRemote
+	// copyRouteServer - „über remote“ bei gleichem Konto: rsync kopiert auf
+	// dem Server selbst
+	copyRouteServer
+)
+
+// transferRouteFor liefert den Weg des bisherigen Kopierens: über diesen
+// PC, sobald ein Server beteiligt ist; Lokal -> Lokal ohne Anzeige.
+//
+// @param src - Quelle
+// @param dst - Ziel
+// @return copyRoute - Weg
+// @date   2026-12-07 12:56
+func transferRouteFor(src, dst remoteFS) copyRoute {
+	if isLocalFS(src) && isLocalFS(dst) {
+		return copyRouteNone
+	}
+	return copyRouteLocal
+}
+
+// setRoute ändert den angezeigten Weg und meldet das sofort (für T4:
+// Direktweg und Teil-Rückfall auf den PC-Weg).
+//
+// @param route - neuer Weg
+// @date   2026-12-07 12:56
+func (r *copyRun) setRoute(route copyRoute) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.progress.route == route {
+		return
+	}
+	r.progress.route = route
+	r.sendProgressLocked(true)
+}
+
+// copyProgressBox hält den zuletzt gemeldeten Fortschritt für die
+// Oberfläche bereit. Während einer offenen Rückfrage wartet dort kein
+// Kommando am Ereigniskanal (sonst bliebe ein Testhelfer, der Kommandos
+// synchron ausführt, hängen, und nach der Antwort gäbe es zwei Leser); ein
+// Zeitgeber holt den Stand stattdessen hier ab.
+type copyProgressBox struct {
+	mu  sync.Mutex
+	p   copyProgress
+	set bool
+}
+
+// store legt einen Stand ab (nil-Box: nichts).
+//
+// @param p - Stand
+// @date   2026-12-07 12:56
+func (b *copyProgressBox) store(p copyProgress) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.p, b.set = p, true
+	b.mu.Unlock()
+}
+
+// load liefert den zuletzt abgelegten Stand.
+//
+// @return copyProgress - Stand
+// @return bool - false = noch nichts abgelegt (oder nil-Box)
+// @date   2026-12-07 12:56
+func (b *copyProgressBox) load() (copyProgress, bool) {
+	if b == nil {
+		return copyProgress{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.p, b.set
+}
 
 // beginActive meldet einen Eintrag als "wird gerade bearbeitet" an. Darf
 // gleichzeitig aufgerufen werden (Arbeiter, Verzeichnis-Aufträge).
@@ -128,15 +228,22 @@ func (r *copyRun) sendProgressLocked(force bool) {
 }
 
 // emitProgressLocked sendet den aktuellen Stand samt laufendem Eintrag
-// (nicht blockierend) und macht einen gestellten Zeitgeber ungültig.
-// r.mu ist gesperrt.
+// (nicht blockierend) und macht einen gestellten Zeitgeber ungültig. Der
+// Stand landet außerdem in req.progressBox (Build 94) - auch wenn der Kanal
+// voll ist. r.mu ist gesperrt (Sperr-Reihenfolge: r.mu vor queue.mu).
+// Jede Meldung trägt eine laufende Nummer (seq, seit 2026-12-08), damit
+// die Oberfläche nach einer Rückfrage alte Stände aus dem Kanal verwirft.
 //
-// @date   2026-11-30 12:47
+// @date   2026-12-08 11:26
 func (r *copyRun) emitProgressLocked() {
 	r.lastSent = time.Now()
 	r.stopProgressTimerLocked()
+	r.progressSeq++
 	snapshot := r.progress
+	snapshot.seq = r.progressSeq
 	snapshot.current = r.activePathLocked()
+	snapshot.queuedConflicts = r.queue.waiting()
+	r.req.progressBox.store(snapshot)
 	select {
 	case r.events <- copyEvent{progress: &snapshot}:
 	default:

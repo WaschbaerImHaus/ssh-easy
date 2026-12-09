@@ -28,13 +28,21 @@
 // aus Quellen mit io.ReaderAt (*sftp.File, *os.File) mehrere Blöcke
 // gleichzeitig und gibt sie in der richtigen Reihenfolge weiter.
 //
+// Rückfragen beim Überschreiben (Build 94): Aufträge des Auflösers der
+// Warteschlange (filemanager_conflict.go) laufen über dieselben Arbeiter.
+//
+// Zeit und Rechte (Bugfix 2026-12-08): setAttributes meldet Fehler zurück;
+// verweigert das Ziel setstat, zählt noteAttrFailure das (Hinweis in der
+// Ergebnismeldung, höchstens zwei Logzeilen pro Lauf).
+//
 // @author Kurt Ingwer
-// @date   2026-11-30 12:47
+// @date   2026-12-08 11:26
 
 package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path"
@@ -530,13 +538,14 @@ func pipeCopyAt(ctx context.Context, dst io.WriterAt, src io.Reader, budget *cop
 }
 
 // forEachParallel ruft fn für jeden Eintrag auf, mit bis zu copyParallel
-// Aufrufen gleichzeitig, und kehrt zurück, wenn alle fertig sind.
+// Aufrufen gleichzeitig, und kehrt zurück, wenn alle fertig sind. Seit
+// 2026-12-08 generisch (finishDirs übergibt Verzeichnis + Art).
 //
 // @param nodes - Einträge
 // @param fn - Arbeit pro Eintrag (muss gleichzeitig laufen dürfen)
-// @date   2026-10-24 20:10
-func forEachParallel(nodes []copyNode, fn func(copyNode)) {
-	work := make(chan copyNode)
+// @date   2026-12-08 11:26
+func forEachParallel[T any](nodes []T, fn func(T)) {
+	work := make(chan T)
 	var wg sync.WaitGroup
 	for i := 0; i < min(max(copyParallel, 1), len(nodes)); i++ {
 		wg.Add(1)
@@ -555,24 +564,66 @@ func forEachParallel(nodes []copyNode, fn func(copyNode)) {
 }
 
 // setAttributes setzt Rechte und Änderungszeit gleichzeitig (eine
-// Rundreise statt zwei). Fehler werden ignoriert (eingeschränkte Hoster).
-// Die Datei muss geschlossen sein, sonst könnte ein späteres Schreiben die
-// Zeit wieder ändern.
+// Rundreise statt zwei). Die Datei muss geschlossen sein, sonst könnte ein
+// späteres Schreiben die Zeit wieder ändern. Seit 2026-12-08 kommen die
+// Fehler zurück (vorher still verworfen: verweigerte der Zielserver
+// setstat, galt die Kopie als vollständig, Zeit und Rechte fehlten aber).
+// Ein Fehler ist trotzdem kein Kopierfehler - der Aufrufer zählt ihn nur
+// (copyRun.noteAttrFailure).
 //
 // @param fsys - Dateisystem
 // @param p - Pfad
 // @param perm - Rechte
 // @param mtime - Zugriffs- und Änderungszeit
-// @date   2026-10-24 20:10
-func setAttributes(fsys remoteFS, p string, perm os.FileMode, mtime time.Time) {
+// @return error - nil oder die Fehler von Chmod und Chtimes (errors.Join)
+// @date   2026-12-08 11:26
+func setAttributes(fsys remoteFS, p string, perm os.FileMode, mtime time.Time) error {
 	var wg sync.WaitGroup
+	var chmodErr error
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_ = fsys.Chmod(p, perm)
+		chmodErr = fsys.Chmod(p, perm)
 	}()
-	_ = fsys.Chtimes(p, mtime, mtime)
+	timesErr := fsys.Chtimes(p, mtime, mtime)
 	wg.Wait()
+	return errors.Join(chmodErr, timesErr)
+}
+
+// noteAttrFailure verbucht, dass Rechte oder Zeit eines sonst fertigen
+// Eintrags nicht gesetzt werden konnten (Ziel verweigert setstat, z. B. NAS
+// mit Windows-ACL, Cloud-SFTP, sftp-server -P setstat). Das ist kein
+// Kopierfehler: Der Eintrag zählt als kopiert, das Ergebnis trägt nur die
+// Zahl (copyResult.attrFailures, Hinweis in der Meldung). Ins Log kommt nur
+// der ERSTE Fehler (Pfad und Text bereinigt); die Summenzeile schreibt
+// logAttrFailures am Ende - so bleiben es auch bei 300.000 Dateien höchstens
+// zwei Zeilen. Darf gleichzeitig aufgerufen werden (Arbeiter, finishDirs).
+//
+// @param p - Zielpfad (nicht vertrauenswürdig, nur bereinigt ins Log)
+// @param err - Fehler aus setAttributes bzw. Chtimes
+// @date   2026-12-08 11:26
+func (r *copyRun) noteAttrFailure(p string, err error) {
+	r.mu.Lock()
+	r.result.attrFailures++
+	first := r.result.attrFailures == 1
+	r.mu.Unlock()
+	if first {
+		r.req.logfSafe("Datei-Manager: Zeit/Rechte nicht übernommen: %s (%s)", sanitizeFileName(p), bulkLogText(err.Error()))
+	}
+}
+
+// logAttrFailures schreibt am Ende eines Laufs die Summenzeile zu
+// noteAttrFailure (nur wenn es Fehlschläge gab). Erst aufrufen, wenn alle
+// Arbeiter und finishDirs fertig sind.
+//
+// @date   2026-12-08 11:26
+func (r *copyRun) logAttrFailures() {
+	r.mu.Lock()
+	n := r.result.attrFailures
+	r.mu.Unlock()
+	if n > 0 {
+		r.req.logfSafe("Datei-Manager: Zeit/Rechte bei %d Einträgen nicht übernommen (Ziel verweigert)", n)
+	}
 }
 
 // copyJob ist eine Datei, die ein Arbeiter überträgt.
@@ -582,6 +633,9 @@ type copyJob struct {
 	dstPath string
 	// Auftrag für das neu angelegte Elternverzeichnis (nil = es gab es schon)
 	parent *dirJob
+	// Zähler, den der Arbeiter nach dem Auftrag herunterzählt (Build 94:
+	// &copyRun.queueJobs bei Aufträgen des Auflösers; nil = copyRun.inflight)
+	wg *sync.WaitGroup
 }
 
 // dirJob ist das Anlegen eines neuen Verzeichnisses (Mkdir + chmod 0700)
@@ -685,11 +739,15 @@ func (r *copyRun) parentDirJob(node copyNode) *dirJob {
 	return r.dirJobs[path.Dir(node.rel)]
 }
 
-// startWorkers startet copyParallel Arbeiter für Dateiübertragungen.
+// startWorkers startet copyParallel Arbeiter für Dateiübertragungen. Nach
+// jedem Auftrag zählt der Arbeiter den Zähler des Auftrags herunter
+// (copyJob.wg, sonst inflight): Aufträge des Auflösers (Build 94) laufen
+// nicht über inflight, weil dispatch auf inflight wartet (targetInfo) und
+// ein gleichzeitiges Add aus null bei einem laufenden Wait verboten ist.
 //
 // @return chan<- copyJob - Aufträge (schließen, wenn alle vergeben sind)
 // @return func() - wartet, bis alle Arbeiter fertig sind
-// @date   2026-10-23 09:40
+// @date   2026-12-07 12:56
 func (r *copyRun) startWorkers() (chan<- copyJob, func()) {
 	jobs := make(chan copyJob)
 	var wg sync.WaitGroup
@@ -699,7 +757,11 @@ func (r *copyRun) startWorkers() (chan<- copyJob, func()) {
 			defer wg.Done()
 			for job := range jobs {
 				r.transfer(job)
-				r.inflight.Done()
+				if job.wg != nil {
+					job.wg.Done()
+				} else {
+					r.inflight.Done()
+				}
 			}
 		}()
 	}

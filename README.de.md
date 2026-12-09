@@ -226,8 +226,12 @@ Umschalten: `F9` -> *Optionen* -> *Automatisch neu einlesen* (Standard an, gespe
 rekursiv, Symlinks als Symlink, mit Rechten und Änderungszeit. Nach einer Bestätigung
 erscheint ein Fortschrittsfenster (`Esc` bricht ab). Existiert ein Ziel schon, wird mit
 Größe und Datum beider Dateien nachgefragt: `j` überschreiben, `n` überspringen,
-`a` alle, `k` keine, `u` alle, wenn neuer, `g` alle, wenn größer, `Esc` abbrechen. Die
-Daten laufen über deinen Rechner, die Server müssen sich nicht gegenseitig erreichen.
+`a` alle, `k` keine, `u` alle, wenn neuer, `g` alle, wenn größer, `Esc` abbrechen. Die Rückfrage
+hält das Kopieren nicht an: Konflikte warten in einer Schlange und werden nacheinander gefragt, während alles
+andere im Hintergrund weiterkopiert (das Fortschrittsfenster zeigt die Zahl der wartenden Rückfragen;
+`a`, `k`, `u`, `g` gelten auch für schon wartende Einträge). Standardmäßig laufen die
+Daten über deinen Rechner, die Server müssen sich nicht gegenseitig erreichen (den Direktweg zwischen
+zwei Servern beschreibt *Direktübertragung* weiter unten).
 Jede Datei wird erst unter einem Temp-Namen nur für dich lesbar geschrieben und am Ende
 umbenannt: Private Dateien sind auf dem Ziel nie für andere lesbar, eine vorhandene
 Datei wird erst ersetzt, wenn die neue vollständig ist. Bleibt nach einem Abbruch (z. B.
@@ -255,6 +259,56 @@ Kopiervorgang 8 oder mehr davon erzeugt (GNU- oder uutils-`mkdir`, Rechte 0700),
 Verzeichnis. Scheitert `find` nach einem Verbindungsabriss, bekommt es nach dem Neuverbinden einen
 neuen Versuch; nach 2 Fehlversuchen (oder 3 Netzabrissen) bleibt es bis zum Schließen des
 Datei-Managers aus.
+
+**Weg-Anzeige (Build 94):** Das Fortschrittsfenster jedes Kopierens oder Verschiebens zeigt, wie die Daten laufen:
+*über lokal* (die Daten laufen über diesen PC) oder *über remote* (Server zu Server oder Kopie auf dem
+Server selbst bei gleichem Konto). Bei einem Teil-Rückfall wechselt die Anzeige mit, und das Ergebnis nennt beide Anteile
+(*über remote: N, über lokal: M*).
+
+**Direktübertragung Server → Server (Build 94):** Zeigen beide Fenster Server, müssen die Daten nicht
+zweimal über deinen PC laufen (Download von Server 1, Upload zu Server 2) – Server 1 kann sie selbst an Server 2
+schicken, was bei langsamer eigener Leitung deutlich schneller ist. Dazu läuft `rsync` auf Server 1 und verbindet sich
+per SSH mit Server 2. ssh-easy reicht Server 1 für die Dauer der Übertragung einen **eingeschränkten Agenten** weiter:
+genau **einen** Schlüssel (die Schlüsseldatei, mit der ssh-easy selbst Server 2 angemeldet hat), nur für Server 2 benutzbar
+(an dessen Host-Key gebunden, `session-bind`), höchstens 2 Unterschriften, höchstens 2 Minuten; nie dein System-Agent und
+nie ein anderer Schlüssel. Passwörter und Schlüsseldateien werden nie auf Server 1 kopiert. Server 1 bekommt nur den
+Host-Key von Server 2 aus deiner `known_hosts` und prüft ihn streng.
+
+*Risiko (vor JEDEM Start als Hinweis, nichts wird gespeichert):* Während der Übertragung können **Root oder Programme
+deines eigenen Kontos auf Server 1 sich als dein Benutzer bei Server 2 anmelden und dort dauerhaften Zugang einrichten**
+(zum Beispiel einen eigenen Schlüssel in `authorized_keys` eintragen). Nur bestätigen, wenn du Server 1 vertraust.
+`j`/`y` = direkt, `n` = über diesen PC, `q`/`Esc` = abbrechen; `Enter` bewirkt nichts. Bis zur Bestätigung bekommt
+Server 1 gar keinen Agenten.
+
+*Voraussetzungen:* beide Fenster zeigen Linux-Server mit Befehlsausführung; `rsync` ab 3.1.0 auf **beiden**
+Servern; OpenSSH ab 8.9 auf Server 1 (ältere Versionen können den Schlüssel nicht an Server 2 binden – dann nutzt
+ssh-easy den Direktweg nie); Server 2 ist per **Schlüsseldatei** angemeldet (nicht per Passwort, nicht über den
+System-Agenten); der Host-Key von Server 2 steht in deiner `known_hosts`; Server 1 muss Server 2 erreichen; sshd auf
+Server 1 muss Agent-Weiterleitung erlauben; `Esc` muss einen Befehl auf Server 1 wirklich beenden können. Der Zielpfad darf
+kein `*`, `?`, `[` oder `\` enthalten. Ist eine Bedingung nicht erfüllt, beginnt das Kopieren sofort wie gewohnt über diesen PC,
+und das Ergebnis nennt den kurzen Grund. Einträge, deren Ziel schon existiert, laufen immer über diesen PC, mit den üblichen
+Rückfragen zum Überschreiben.
+
+*Gleiches Konto* (Host, Port und Benutzer gleich, auch bei zwei Einträgen): `rsync` kopiert auf dem Server selbst, ohne SSH
+und ohne Agent, daher ohne Risikohinweis.
+
+*Sicherheit:* Server 1 bekommt einen privaten Auftragsordner `~/.ssh-easy-xfer-<zufällig>/` (Rechte 0700) mit der Dateiliste,
+der `known_hosts`-Zeile und einer eigenen `ssh_config`; er wird am Ende, nach Fehlern und nach `Esc` gelöscht. Die Befehlszeile ist fest, kein Dateiname
+ist je Teil davon. Das Ergebnis übernimmt ssh-easy nicht von rsync: Danach prüft es das Ziel über seine eigene
+SFTP-Verbindung (*Gegenprobe am Ziel: N von M Verzeichnissen geprüft*) – jede Datei mit richtigem Typ und
+richtiger Größe, jedes Verzeichnis, jeder Symlink. Was fehlt, wird über diesen PC nachkopiert. Beim Verschieben (`F6`) wird in der Quelle nur
+Geprüftes gelöscht. `Esc` beendet rsync; was schon übertragen ist, bleibt am Ziel. Während der Übertragung haben neue Verzeichnisse am Ziel
+die Rechte 0700; die echten Rechte setzt ssh-easy am Ende.
+Die obersten Zielverzeichnisse legt ssh-easy vor dem Start von rsync selbst an (exklusiv, nie ein vorhandenes Verzeichnis) und
+prüft sie vor dem Nachsetzen von Rechten und vor dem Löschen der Quelle (`F6`) frisch: Gehört ein Ordner nicht mehr dir oder
+dürfen Gruppe oder Andere darin schreiben, bleibt der Teilbaum unangetastet und die Quelle wird nicht gelöscht. Die Gegenprobe
+prüft auch die Rechte; setuid, setgid und Sticky-Bit werden wie beim Weg über diesen PC nicht übernommen.
+
+**Zeit und Rechte (Build 94):** Vorhandene Zielverzeichnisse bekommen jetzt ebenfalls die Änderungszeit der
+Quelle (nur die Zeit, nie die Rechte). Verweigert das Ziel das Setzen von Zeit oder Rechten (manche NAS- oder
+Cloud-SFTP-Server), gilt die Kopie trotzdem als erledigt; das Ergebnis ergänzt *Zeit/Rechte bei N
+Einträgen nicht übernommen (Ziel verweigert)*, und das Log bekommt höchstens zwei Zeilen dazu. Der Fortschrittsbalken springt
+nach einer Überschreib-Rückfrage nicht mehr zurück.
 
 **Dateinamen auf dem Bildschirm:** Zeichen, deren Breite sich je nach Terminal unterscheidet (Emoji mit
 Hautfarbe oder Verbindern, Flaggen, Variationsselektoren, manche indischen Vokalzeichen), erscheinen in
@@ -390,6 +444,7 @@ Weitere Einstellungen in `connections.json`: `language`, `font_size`, `window_co
 - Import: Größenlimit, jeder Eintrag geprüft, keine Steuer-/Formatzeichen, Schlüsselpfade aus der Datei werden ignoriert, neue IDs
 - Die DNS-Fallback-Server werden nur genutzt, wenn der DNS des Netzwerks nicht antwortet, und nie für lokale Namen (`.local`, `.lan`, Namen ohne Punkt …); einem unbekannten Host-Key, der über den Fallback-DNS erreicht wurde, wird nicht automatisch vertraut
 - Einfügen per Shift+Einfg nutzt Bracketed Paste, sobald die Remote-Shell es aktiviert (`ESC[?2004h`): Der Text wird in `ESC[200~ … ESC[201~` eingeschlossen, eingebettete Marker werden entfernt – mehrzeiliger Inhalt wird nicht Zeile für Zeile sofort ausgeführt
+- Direktübertragung Server → Server: Server 1 bekommt nur einen eingeschränkten Agenten mit EINEM Schlüssel, gebunden an den Host-Key von Server 2, höchstens 2 Unterschriften, erst nach deiner Bestätigung (Risikohinweis vor jedem Start); das Ergebnis prüft ssh-easy selbst über seine eigene SFTP-Verbindung (siehe *Direktübertragung*)
 
 ## Lizenz
 

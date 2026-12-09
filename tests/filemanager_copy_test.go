@@ -67,6 +67,82 @@ type memFS struct {
 	// Chmod/Chtimes verbieten (eingeschränkter Hoster)
 	noAttrs bool
 	closed  bool
+	// Chmod bzw. Chtimes liefern diesen Fehler (nil = kein Fehler); wie noAttrs,
+	// aber mit eigenem Fehlertext (Bugfix 2026-12-08)
+	chmodErr, chtimesErr error
+	// Wird vor jedem Chtimes aufgerufen (ohne Sperre); ein Fehler als Ergebnis
+	// ersetzt den Aufruf (z. B. Verbindungsverlust nur bei einem Pfad)
+	onChtimes func(p string) error
+	// Aufrufzähler je Vorgang und Pfad ("chtimes", "chmod", "lstat"), auch
+	// für gescheiterte Aufrufe; lesen mit callCount
+	calls map[string]int
+	// Testuhr: Jede Änderung eines Verzeichnisses (Anlegen, Umbenennen,
+	// Löschen darin) setzt seine Zeit auf den nächsten Wert dieser Uhr, wie
+	// ein echtes Dateisystem. Die Werte liegen ab memClockBase, also weit
+	// weg von allen Quellzeiten der Tests (Bugfix 2026-12-08)
+	clockTicks int64
+}
+
+// memClockBase ist der Nullpunkt der Testuhr von memFS (Jahr 2031: kein Test
+// verwendet sie als Quellzeit, und eine „liegen gebliebene“ Temp-Datei sieht
+// mit ihr nie alt aus).
+var memClockBase = time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// tick liefert den nächsten Wert der Testuhr (Aufrufer hält die Sperre).
+func (m *memFS) tick() time.Time {
+	m.clockTicks++
+	return memClockBase.Add(time.Duration(m.clockTicks) * time.Second)
+}
+
+// touchDir setzt die Zeit eines Verzeichnisses auf die Testuhr, so wie jede
+// Änderung seines Inhalts es täte (Aufrufer hält die Sperre).
+func (m *memFS) touchDir(dir string) {
+	if n, ok := m.nodes[dir]; ok && n.mode.IsDir() {
+		n.modTime = m.tick()
+	}
+}
+
+// bump zählt einen Aufruf (Aufrufer hält die Sperre).
+func (m *memFS) bump(op, p string) {
+	if m.calls == nil {
+		m.calls = map[string]int{}
+	}
+	m.calls[op+" "+p]++
+}
+
+// callCount liefert, wie oft ein Vorgang ("chtimes", "chmod", "lstat") auf
+// einem Pfad aufgerufen wurde.
+func (m *memFS) callCount(op, p string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls[op+" "+p]
+}
+
+// callsUnder zählt die Aufrufe eines Vorgangs auf einem Pfad unterhalb von dir
+// (ohne dir selbst).
+func (m *memFS) callsUnder(op, dir string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	total := 0
+	for key, n := range m.calls {
+		if p, ok := strings.CutPrefix(key, op+" "); ok && strings.HasPrefix(p, dir+"/") {
+			total += n
+		}
+	}
+	return total
+}
+
+// follow löst einen Symlink wie ein Server beim setstat auf (eine Ebene):
+// Chmod/Chtimes wirken auf das Ziel, nicht auf den Link (Aufrufer hält die Sperre).
+func (m *memFS) follow(p string, n *memNode) *memNode {
+	if n == nil || n.mode&fs.ModeSymlink == 0 {
+		return n
+	}
+	target := n.target
+	if !path.IsAbs(target) {
+		target = path.Join(path.Dir(p), target)
+	}
+	return m.nodes[target]
 }
 
 // newMemFS erzeugt ein leeres Dateisystem mit "/" und dem Home-Verzeichnis.
@@ -162,6 +238,7 @@ func (m *memFS) ReadDir(p string) ([]os.FileInfo, error) {
 func (m *memFS) Lstat(p string) (os.FileInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.bump("lstat", p)
 	n, ok := m.nodes[p]
 	if !ok {
 		return nil, os.ErrNotExist
@@ -310,7 +387,8 @@ func (m *memFS) CreateExclusive(p string) (io.WriteCloser, error) {
 	if _, ok := m.nodes[p]; ok {
 		return nil, os.ErrExist
 	}
-	m.nodes[p] = &memNode{mode: 0o644}
+	m.nodes[p] = &memNode{mode: 0o644, modTime: m.tick()}
+	m.touchDir(dir)
 	m.created[dir]++
 	return &memWriter{fs: m, p: p, fail: m.failNth[dir] == m.created[dir]}, nil
 }
@@ -329,6 +407,8 @@ func (m *memFS) RenameOverwrite(oldPath, newPath string) error {
 	}
 	m.nodes[newPath] = n
 	delete(m.nodes, oldPath)
+	m.touchDir(path.Dir(oldPath))
+	m.touchDir(path.Dir(newPath))
 	return nil
 }
 
@@ -344,7 +424,8 @@ func (m *memFS) Mkdir(p string) error {
 	if parent, ok := m.nodes[path.Dir(p)]; !ok || !parent.mode.IsDir() {
 		return os.ErrNotExist
 	}
-	m.nodes[p] = &memNode{mode: fs.ModeDir | 0o755}
+	m.nodes[p] = &memNode{mode: fs.ModeDir | 0o755, modTime: m.tick()}
+	m.touchDir(path.Dir(p))
 	return nil
 }
 
@@ -371,6 +452,7 @@ func (m *memFS) Remove(p string) error {
 		}
 	}
 	delete(m.nodes, p)
+	m.touchDir(path.Dir(p))
 	return nil
 }
 
@@ -401,6 +483,7 @@ func (m *memFS) RemoveDir(p string) error {
 		}
 	}
 	delete(m.nodes, p)
+	m.touchDir(path.Dir(p))
 	return nil
 }
 
@@ -410,18 +493,23 @@ func (m *memFS) Symlink(target, linkPath string) error {
 	if _, ok := m.nodes[linkPath]; ok {
 		return os.ErrExist
 	}
-	m.nodes[linkPath] = &memNode{mode: fs.ModeSymlink | 0o777, target: target}
+	m.nodes[linkPath] = &memNode{mode: fs.ModeSymlink | 0o777, target: target, modTime: m.tick()}
+	m.touchDir(path.Dir(linkPath))
 	return nil
 }
 
 func (m *memFS) Chmod(p string, mode os.FileMode) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.bump("chmod", p)
 	if m.noAttrs {
 		return os.ErrPermission
 	}
-	n, ok := m.nodes[p]
-	if !ok {
+	if m.chmodErr != nil {
+		return m.chmodErr
+	}
+	n := m.follow(p, m.nodes[p])
+	if n == nil {
 		return os.ErrNotExist
 	}
 	n.mode = n.mode&fs.ModeType | mode.Perm()
@@ -429,13 +517,25 @@ func (m *memFS) Chmod(p string, mode os.FileMode) error {
 }
 
 func (m *memFS) Chtimes(p string, atime, mtime time.Time) error {
+	hook := m.onChtimes
+	m.mu.Lock()
+	m.bump("chtimes", p)
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(p); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.noAttrs {
 		return os.ErrPermission
 	}
-	n, ok := m.nodes[p]
-	if !ok {
+	if m.chtimesErr != nil {
+		return m.chtimesErr
+	}
+	n := m.follow(p, m.nodes[p])
+	if n == nil {
 		return os.ErrNotExist
 	}
 	n.modTime = mtime
@@ -708,20 +808,33 @@ func TestCopyConflictEventDetails(t *testing.T) {
 }
 
 // TestCopyConflictAbort - Esc in der Rückfrage bricht den Vorgang ab.
+// Seit Build 94 hält die Rückfrage das übrige Kopieren nicht mehr an: notiz.txt
+// darf also schon vor dem Abbruch kopiert worden sein (früher fehlte sie).
+// Der Schutzzweck bleibt: Ergebnis „abgebrochen“, das Konfliktziel bleibt
+// unverändert, es liegt keine Temp-Datei herum, und was schon am Ziel liegt,
+// ist vollständig (keine halbe Datei).
 func TestCopyConflictAbort(t *testing.T) {
 	src, dst := newCopySource(), newMemFS("/srv/b")
 	dst.addFile("/srv/b/projekt/main.go", "alt", 0o644, copyTestTime)
 	req := copyRequest{src: src, dst: dst, srcDir: "/home/a", dstDir: "/srv/b", names: []string{"projekt", "notiz.txt"}}
-	res, _ := runCopySync(t, context.Background(), req, func(string) copyConflictAnswer { return copyAnswerAbort })
+	res, questions := runCopySync(t, context.Background(), req, func(string) copyConflictAnswer { return copyAnswerAbort })
 	if !res.cancelled {
 		t.Error("nicht als abgebrochen gemeldet")
+	}
+	if len(questions) != 1 {
+		t.Errorf("Rückfragen = %v, erwartet genau eine (danach ist alles abgebrochen)", questions)
 	}
 	if got, _ := dst.content("/srv/b/projekt/main.go"); got != "alt" {
 		t.Error("Datei trotz Abbruch überschrieben")
 	}
-	if _, ok := dst.content("/srv/b/notiz.txt"); ok {
-		t.Error("nach dem Abbruch wurde weiterkopiert")
+	// Im Hintergrund kann notiz.txt schon fertig sein - dann vollständig
+	if got, ok := dst.content("/srv/b/notiz.txt"); ok && got != "hallo" {
+		t.Errorf("notiz.txt halb geschrieben: %q", got)
 	}
+	if len(res.copiedNames) != 0 {
+		t.Errorf("kopierte Namen = %v, erwartet keine (abgebrochen)", res.copiedNames)
+	}
+	assertNoTempFiles(t, dst)
 }
 
 // TestCopyOverwriteSymlinkTarget - steht am Ziel ein Symlink, wird er beim

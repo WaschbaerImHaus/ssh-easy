@@ -92,6 +92,12 @@ const (
 type fileManager struct {
 	// Laufende Nummer der Sitzung: Ergebnisse älterer Sitzungen werden verworfen
 	session int
+	// Nummer der letzten Vorprüfung des Direktwegs (Build 94, Fix
+	// 2026-12-08): zählt je Sitzung nur hoch. Liegt bewusst NICHT in
+	// fmCopyState - das wird bei jedem F5/F6 neu angelegt, die Nummer finge
+	// dann wieder bei 1 an und ein spätes Ergebnis einer abgebrochenen
+	// Vorprüfung gälte als aktuell
+	directCheckSeq int
 	// Ein-Fenster-Modus: rechts "(keine)" gewählt (ein Fenster, kein
 	// Kopieren/Verschieben)
 	single bool
@@ -241,8 +247,11 @@ func (m AppModel) openFileManager() (tea.Model, tea.Cmd) {
 // in der Liste: Erfolg in successMsg, Fehler in errorMsg.
 //
 // @return AppModel - Modell in ViewList
-// @date   2026-12-01 20:50
+// @date   2026-12-07 13:20
 func (m AppModel) closeFileManager() AppModel {
+	// Laufende Vorprüfung bzw. unbestätigten Plan der Direktübertragung
+	// aufräumen (Build 94; Auftragsordner, eigene Verbindung)
+	m.fmDirectDiscard()
 	for i := range m.fm.panels {
 		if m.fm.panels[i].fs != nil {
 			m.fm.panels[i].fs.Close()

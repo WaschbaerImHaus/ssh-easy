@@ -33,8 +33,10 @@
 //     und spielt ihn nach sftpKillMode (killMode): endet auf KILL mit
 //     exit-signal "KILL" (Standard, wie ein normaler OpenSSH), ignoriert jedes
 //     Signal, endet sofort mit Exit 0, endet mit exit-signal "TERM", endet mit
-//     Exit 0 erst nach einem Signal (wie ForceCommand, das Signale ablehnt)
-//     oder mit Exit-Code nach dem Signal. Die Versionsprüfung lässt sich
+//     Exit 0 erst nach einem Signal (wie ForceCommand, das Signale ablehnt),
+//     mit Exit-Code nach dem Signal oder wie der Standard, aber erst nach
+//     dem ZWEITEN Signal (sftpKillLoseFirst: sshd verliert das erste Signal,
+//     wenn killpg vor setsid() ankommt). Die Versionsprüfung lässt sich
 //     verzögern (probeDelay).
 //
 // Der Client prüft den Host-Key des Servers fest (ssh.FixedHostKey, nie
@@ -99,6 +101,11 @@ const (
 	// sftpBulkStderr führt nichts aus, schreibt Text (mit Steuerzeichen) auf
 	// stderr und meldet Exit 0
 	sftpBulkStderr
+	// sftpBulkHangKillable liest die Pfade und meldet den Start, führt aber
+	// nichts aus (wie sftpBulkHang) und endet nur auf das Signal KILL mit
+	// exit-signal "KILL" (Esc-Tests, Build 94). Wie der Kanal endete, merkt
+	// endedBy ("signal:KILL" oder "closed")
+	sftpBulkHangKillable
 )
 
 // sftpKillMode wählt, wie der Testserver die KILL-Prüfung (bulkKillProbeCommand,
@@ -121,6 +128,11 @@ const (
 	// sftpKillExitCode endet auf das erste Signal mit Exit-Code 137 (wie eine
 	// Shell, die KILL als Zahl meldet, statt als Signal)
 	sftpKillExitCode
+	// sftpKillLoseFirst verwirft das ERSTE Signal je Prüfbefehl still und
+	// beendet den Befehl beim nächsten KILL mit exit-signal "KILL" (wie sshd,
+	// wenn killpg vor setsid() des Kindes ankommt: erstes Signal verloren,
+	// Fix 2026-12-08, siehe probeBulkKillOnce)
+	sftpKillLoseFirst
 )
 
 // sftpExitSignalMsg ist die Nutzlast der SSH-Anfrage "exit-signal" (RFC 4254).
@@ -135,6 +147,16 @@ type sftpExitSignalMsg struct {
 type sftpSignalRecord struct {
 	command string
 	signal  string
+	// wantReply - das Signal kam mit want-reply
+	wantReply bool
+	// at - Ankunftszeit
+	at time.Time
+}
+
+// sftpClosedRecord merkt, wann ein Exec-Kanal (Befehl) geschlossen wurde.
+type sftpClosedRecord struct {
+	command string
+	at      time.Time
 }
 
 // Ausgaben der Prüfung auf GNU coreutils (bulkProbeCommand), wie echte Server
@@ -242,7 +264,8 @@ type sftpTestServer struct {
 	// davon inzwischen geschlossenen Kanäle (der Client hat sie geschlossen)
 	execOpened, execClosed atomic.Int32
 	// unanswered hält die unbeantworteten Kanal-Anfragen (hangOpens)
-	unanswered []ssh.NewChannel
+	unanswered   []ssh.NewChannel
+	unansweredGC []*gateConn
 	// Massenbefehle (Build 92): Ausgabe der Prüfung (string, Standard GNU),
 	// Prüfung hängen lassen, Modus für rm/mkdir
 	probeOut  atomic.Value
@@ -264,6 +287,20 @@ type sftpTestServer struct {
 	signals []sftpSignalRecord
 	// KILL-Prüfung (Build 92): Modus (sftpKillMode), Zähler der Prüfbefehle und
 	// künstliche Verzögerung der Versionsprüfung in Nanosekunden
+	// Signal-Fehler (Esc-Tests, Build 94): Die ersten loseSignals Signale an
+	// Kanäle mit dem Befehl loseCommand gehen "verloren" (sshd: killpg vor
+	// setsid()): sie erreichen den Befehl nicht und werden - wenn
+	// replySignals gesetzt ist - mit FAILURE beantwortet. Ohne replySignals
+	// antwortet der Server NIE auf "signal" (alter Stand des Fakes). Ohne
+	// loseSignals (0) kommt jedes Signal an und wird mit SUCCESS beantwortet.
+	// Alles unter bulkMu setzen und lesen (signalFaults)
+	loseCommand  string
+	loseSignals  int
+	replySignals bool
+	// endedBy merkt, wie ein rm-Kanal im Modus sftpBulkHangKillable endete;
+	// closedChans, wann welcher Kanal geschlossen wurde
+	endedBy        []string
+	closedChans    []sftpClosedRecord
 	killMode       atomic.Int32
 	killProbeCount atomic.Int32
 	// killProbeEnded zählt die KILL-Prüfungen, deren Kanal zu ist (Befehl beendet
@@ -386,6 +423,7 @@ func (s *sftpTestServer) serve(gc *gateConn, cfg *ssh.ServerConfig) {
 			// Weder annehmen noch ablehnen: der Client wartet
 			s.mu.Lock()
 			s.unanswered = append(s.unanswered, newCh)
+			s.unansweredGC = append(s.unansweredGC, gc)
 			s.mu.Unlock()
 			continue
 		}
@@ -397,6 +435,27 @@ func (s *sftpTestServer) serve(gc *gateConn, cfg *ssh.ServerConfig) {
 	}
 }
 
+// acceptHeld nimmt die mit hangOpens zurückgehaltenen Kanal-Anfragen jetzt an
+// (und bedient sie wie jede Sitzung): Der Client, der sie vor langer Zeit
+// geöffnet hat, bekommt seinen Kanal erst jetzt. Liefert die Zahl.
+func (s *sftpTestServer) acceptHeld() int {
+	s.hangOpens.Store(false)
+	s.mu.Lock()
+	held, gcs := s.unanswered, s.unansweredGC
+	s.unanswered, s.unansweredGC = nil, nil
+	s.mu.Unlock()
+	n := 0
+	for i, newCh := range held {
+		ch, chReqs, err := newCh.Accept()
+		if err != nil {
+			continue
+		}
+		n++
+		go s.session(gcs[i], ch, chReqs)
+	}
+	return n
+}
+
 // session beantwortet Subsystem- und exec-Anfragen eines Kanals.
 func (s *sftpTestServer) session(gc *gateConn, ch ssh.Channel, reqs <-chan *ssh.Request) {
 	noReply := false
@@ -405,8 +464,13 @@ func (s *sftpTestServer) session(gc *gateConn, ch ssh.Channel, reqs <-chan *ssh.
 	command := ""
 	sig := make(chan string, 8)
 	gone := make(chan struct{})
+	// sigN zählt die Signale dieses Kanals (für loseSignals)
+	sigN := 0
 	// Der Anfragenkanal schließt, sobald der Kanal zu ist (Close des Clients)
 	defer func() {
+		s.bulkMu.Lock()
+		s.closedChans = append(s.closedChans, sftpClosedRecord{command: command, at: time.Now()})
+		s.bulkMu.Unlock()
 		close(gone)
 		if noReply {
 			s.execClosed.Add(1)
@@ -454,12 +518,20 @@ func (s *sftpTestServer) session(gc *gateConn, ch ssh.Channel, reqs <-chan *ssh.
 			// Esc im Datei-Manager schickt KILL an den Befehl (Build 92)
 			var p struct{ Signal string }
 			if err := ssh.Unmarshal(req.Payload, &p); err == nil {
+				sigN++
 				s.bulkMu.Lock()
-				s.signals = append(s.signals, sftpSignalRecord{command: command, signal: p.Signal})
+				s.signals = append(s.signals, sftpSignalRecord{command: command, signal: p.Signal, wantReply: req.WantReply, at: time.Now()})
+				lose := s.loseCommand == command && sigN <= s.loseSignals
+				reply := s.replySignals
 				s.bulkMu.Unlock()
-				select {
-				case sig <- p.Signal:
-				default:
+				if !lose {
+					select {
+					case sig <- p.Signal:
+					default:
+					}
+				}
+				if reply && req.WantReply {
+					_ = req.Reply(!lose, nil)
 				}
 			}
 		default:
@@ -511,7 +583,7 @@ func (s *sftpTestServer) runExec(gc *gateConn, ch ssh.Channel, command string, s
 		case command == bulkKillProbeCommand:
 			s.runKillProbe(ch, status, sig, gone)
 		case command == bulkRemoveCommand || command == bulkMkdirCommand:
-			s.runBulkCommand(ch, command, status)
+			s.runBulkCommand(ch, command, status, sig, gone)
 		default:
 			status(127)
 		}
@@ -554,10 +626,13 @@ func (s *sftpTestServer) runProbe(ch ssh.Channel, status func(uint32), gone <-ch
 // runKillProbe beantwortet die KILL-Prüfung (bulkKillProbeCommand) nach
 // sftpKillMode. Das Signal kommt über sig; ohne Signal endet der Befehl nie
 // von selbst (er schläft, bis der Kanal zu ist), außer in sftpKillExitNow.
+// Im Modus sftpKillLoseFirst wird das erste Signal verworfen.
 func (s *sftpTestServer) runKillProbe(ch ssh.Channel, status func(uint32), sig <-chan string, gone <-chan struct{}) {
+	// Modus ZUERST lesen, dann zählen: Wer auf killProbeCount wartet, kann den
+	// Modus danach für die NÄCHSTE Sitzung ändern, ohne diese zu treffen
+	mode := sftpKillMode(s.killMode.Load())
 	s.killProbeCount.Add(1)
 	defer s.killProbeEnded.Add(1)
-	mode := sftpKillMode(s.killMode.Load())
 	switch mode {
 	case sftpKillExitNow:
 		status(0)
@@ -570,11 +645,17 @@ func (s *sftpTestServer) runKillProbe(ch ssh.Channel, status func(uint32), sig <
 		_, _ = ch.SendRequest("exit-signal", false, ssh.Marshal(sftpExitSignalMsg{Signal: name}))
 		_ = ch.Close()
 	}
+	// lostFirst: im Modus sftpKillLoseFirst ist das erste Signal schon verworfen
+	lostFirst := false
 	for {
 		select {
 		case name := <-sig:
+			if mode == sftpKillLoseFirst && !lostFirst {
+				lostFirst = true
+				continue
+			}
 			switch mode {
-			case sftpKillSignal:
+			case sftpKillSignal, sftpKillLoseFirst:
 				if name != "KILL" {
 					continue
 				}
@@ -607,7 +688,7 @@ func (s *sftpTestServer) runKillProbe(ch ssh.Channel, status func(uint32), sig <
 //
 // @author Kurt Ingwer
 // @date   2026-12-01 19:52
-func (s *sftpTestServer) runBulkCommand(ch ssh.Channel, command string, status func(uint32)) {
+func (s *sftpTestServer) runBulkCommand(ch ssh.Channel, command string, status func(uint32), sig <-chan string, gone <-chan struct{}) {
 	input, _ := io.ReadAll(ch)
 	run := s.parseBulkInput(command, input)
 	run.command = command
@@ -636,6 +717,24 @@ func (s *sftpTestServer) runBulkCommand(ch ssh.Channel, command string, status f
 	switch mode {
 	case sftpBulkHang:
 		return
+	case sftpBulkHangKillable:
+		// Nichts ausführen; nur KILL beendet den Befehl (andere Signale, z. B.
+		// vom Hintergrund der Prüfung, werden ignoriert)
+		for {
+			select {
+			case name := <-sig:
+				if name != "KILL" {
+					continue
+				}
+				s.noteEnded("signal:KILL")
+				_, _ = ch.SendRequest("exit-signal", false, ssh.Marshal(sftpExitSignalMsg{Signal: "KILL"}))
+				_ = ch.Close()
+				return
+			case <-gone:
+				s.noteEnded("closed")
+				return
+			}
+		}
 	case sftpBulkFailBefore:
 		status(1)
 		return
@@ -714,6 +813,57 @@ func (s *sftpTestServer) bulkRunsOf(command string) []sftpBulkRun {
 	for _, r := range s.bulkRuns {
 		if command == "" || r.command == command {
 			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// noteEnded merkt, wie ein Kanal endete ("signal:KILL" oder "closed").
+func (s *sftpTestServer) noteEnded(how string) {
+	s.bulkMu.Lock()
+	s.endedBy = append(s.endedBy, how)
+	s.bulkMu.Unlock()
+}
+
+// endedHow liefert die gemerkten Enden (Kopie).
+func (s *sftpTestServer) endedHow() []string {
+	s.bulkMu.Lock()
+	defer s.bulkMu.Unlock()
+	return append([]string(nil), s.endedBy...)
+}
+
+// signalFaults stellt die Signal-Fehler ein (siehe loseSignals): die ersten n
+// Signale an Kanäle mit dem Befehl command gehen verloren; reply = mit
+// FAILURE beantworten (sonst auf "signal" nie antworten). Vor dem Test setzen.
+func (s *sftpTestServer) signalFaults(command string, n int, reply bool) {
+	s.bulkMu.Lock()
+	s.loseCommand, s.loseSignals, s.replySignals = command, n, reply
+	s.bulkMu.Unlock()
+}
+
+// signalRecordsFor liefert die Signale (mit Zeit und want-reply) an Kanäle mit
+// genau diesem Befehl.
+func (s *sftpTestServer) signalRecordsFor(command string) []sftpSignalRecord {
+	s.bulkMu.Lock()
+	defer s.bulkMu.Unlock()
+	var out []sftpSignalRecord
+	for _, r := range s.signals {
+		if r.command == command {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// closedTimes liefert die Zeiten, zu denen Kanäle mit genau diesem Befehl
+// geschlossen wurden (in der Reihenfolge des Schließens).
+func (s *sftpTestServer) closedTimes(command string) []time.Time {
+	s.bulkMu.Lock()
+	defer s.bulkMu.Unlock()
+	var out []time.Time
+	for _, r := range s.closedChans {
+		if r.command == command {
+			out = append(out, r.at)
 		}
 	}
 	return out

@@ -233,8 +233,12 @@ Switch it in `F9` -> *Options* -> *Automatically reread* (on by default, saved, 
 recursively, symlinks as symlinks, with permissions and modification time. After a
 confirmation a progress window appears (`Esc` cancels). If a target already exists you
 are asked, with size and date of both files: `j`/`y` overwrite, `n` skip, `a` all,
-`k` none, `u` all if newer, `g` all if larger, `Esc` cancel. The data flows through your
-computer, so the two servers do not need to reach each other. Every file is written
+`k` none, `u` all if newer, `g` all if larger, `Esc` cancel. The question does not stop the
+copy: conflicts wait in a queue and are asked one after the other while everything else keeps
+copying in the background (the progress window shows the number of waiting questions; `a`, `k`,
+`u`, `g` also apply to the entries already waiting). By default the data flows through your
+computer, so the two servers do not need to reach each other (for the direct route between two
+servers see *Direct transfer* below). Every file is written
 under a temporary name with owner-only permissions and renamed when complete, so a
 private file is never readable by others on the target and an existing file is only
 replaced once the new one is complete. If such a temporary file `.ssh-easy-copy-….tmp` is
@@ -260,6 +264,55 @@ last file of the list. New directories on a server are created with a single com
 creates 8 or more of them (GNU or uutils `mkdir`, mode 0700), with a fallback per directory.
 If `find` fails after a lost connection, it gets one new attempt after reconnecting; after 2 failed
 attempts (or 3 network drops) it stays off until the file manager is closed.
+
+**Route display (Build 94):** the progress window of every copy or move shows how the data travels:
+*via local* (the data passes through this PC) or *via remote* (server to server, or a copy on the
+server itself on the same account). On a partial fallback the display changes, and the result names both parts
+(*via remote: N, via local: M*).
+
+**Direct transfer server to server (Build 94):** if both panels show servers, the data does not have to
+pass through your PC twice (download from server 1, upload to server 2) – server 1 can send it to server 2
+itself, which is much faster when your own connection is slow. For that, `rsync` runs on server 1 and
+connects to server 2 over SSH. ssh-easy hands server 1 a **restricted agent** for the time of the transfer:
+exactly **one** key (the key file ssh-easy itself used to log in to server 2), usable only for server 2
+(bound to its host key, `session-bind`), at most 2 signatures, 2 minutes at most; never your system agent
+and never any other key. Passwords and key files are never copied to server 1. Server 1 only gets the
+host key of server 2 from your `known_hosts` and checks it strictly.
+
+*Risk (shown before EVERY start, nothing is stored):* during the transfer, **root or programs of your own
+account on server 1 can log in to server 2 as your user and set up permanent access there** (for example add
+their own key to `authorized_keys`). Confirm only if you trust server 1. `j`/`y` = direct, `n` = via this PC,
+`q`/`Esc` = cancel; `Enter` does nothing. Until you confirm, server 1 receives no agent at all.
+
+*Requirements:* both panels show Linux servers with command execution; `rsync` 3.1.0 or newer on **both**
+servers; OpenSSH 8.9 or newer on server 1 (older versions cannot bind the key to server 2 – then ssh-easy
+never uses the direct route); server 2 logged in with a **key file** (not a password, not the system
+agent); the host key of server 2 in your `known_hosts`; server 1 must be able to reach server 2; sshd on
+server 1 must allow agent forwarding; `Esc` must really be able to stop a command on server 1. The target
+path must not contain `*`, `?`, `[` or `\`. If a condition is not met, the copy starts at once the usual
+way over this PC and the result names the short reason.
+Entries whose target already exists always go over this PC, with the usual questions about overwriting.
+
+*Same account* (same host, port and user, also with two entries): `rsync` copies on the server itself, without SSH
+and without an agent, therefore without a risk notice.
+
+*Safety:* server 1 gets a private job folder `~/.ssh-easy-xfer-<random>/` (mode 0700) with the file list, the
+`known_hosts` line and its own `ssh_config`; it is deleted at the end, after errors and after `Esc`. The command line is fixed, no file name
+is ever part of it. The result is not taken from rsync: afterwards ssh-easy checks the target over its own
+SFTP connection (*Verification at target: N of M directories checked*) – every file with the right type and
+size, every directory, every symlink. Whatever is missing is copied again over this PC. With `F6` only
+verified files are deleted in the source. `Esc` stops rsync; what has already been transferred stays at the
+target. During the transfer new directories at the target have mode 0700; the real permissions are set at the end.
+ssh-easy creates the top-level target directories itself before rsync starts (exclusively, never adopting an existing one)
+and checks them afresh before setting permissions and before `F6` deletes the source: if a folder is no longer yours or
+group or others may write into it, the subtree is left untouched and the source is not deleted. The verification also checks
+permissions; setuid, setgid and the sticky bit are not carried over, as on the path via this PC.
+
+**Time and permissions (Build 94):** existing target directories now also get the modification time of the
+source (time only, never the permissions). If the target refuses to set time or permissions (some NAS
+or cloud SFTP servers), the copy still counts as done; the result adds *Time/permissions not applied for N
+entries (target refused)* and the log gets at most two lines about it. The progress bar no longer jumps
+back after a question about overwriting.
 
 **File names on screen:** characters whose width differs between terminals (emoji with skin tone or
 joiners, flags, variation selectors, some Indic vowel signs) are shown as `?` in the panels, dialogs and
@@ -391,6 +444,7 @@ Further settings in `connections.json`: `language`, `font_size`, `window_cols` /
 - Import: size limit, every entry validated, no control/format characters, key paths from the file are ignored, new IDs
 - DNS fallback servers are only used when the network's DNS does not answer and never for local names (`.local`, `.lan`, names without a dot, …); an unknown host key reached via fallback DNS is not trusted automatically
 - Shift+Insert paste uses bracketed paste when the remote shell enables it (`ESC[?2004h`): pasted text is wrapped in `ESC[200~ … ESC[201~` and embedded markers are removed, so multi-line clipboard content is not executed line by line
+- Direct transfer server to server: server 1 only gets a restricted agent with ONE key, bound to the host key of server 2, at most 2 signatures, only after your confirmation (risk notice before every start); the result is verified by ssh-easy itself over its own SFTP connection (see *Direct transfer*)
 
 ## Building from Source
 

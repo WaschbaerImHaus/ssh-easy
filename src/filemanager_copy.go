@@ -3,8 +3,12 @@
 // runCopy kopiert Einträge eines Verzeichnisses der Quelle in ein
 // Verzeichnis des Ziels - Verzeichnisse rekursiv mit Inhalt, Symlinks als
 // Symlink (ihr Ziel wird nicht verfolgt). Die Daten laufen über diesen
-// Rechner: lesen von der Quelle, schreiben aufs Ziel; die Server müssen
-// sich nicht gegenseitig erreichen.
+// Rechner („über lokal“): lesen von der Quelle, schreiben aufs Ziel; die
+// Server müssen sich nicht gegenseitig erreichen. Seit Build 94 kann vorher
+// die Direktübertragung laufen („über remote“, filemanager_direct*.go):
+// Server 1 schickt per rsync selbst an Server 2 bzw. kopiert bei gleichem
+// Konto auf dem Server; was sie nicht belegt übertragen hat, läuft danach
+// hier über lokal.
 //
 // Ablauf:
 //  1. Erfassen: Alle Einträge werden vorab gelistet (Gesamtgröße für den
@@ -13,12 +17,18 @@
 //  2. Kopieren: Vorhandene Verzeichnisse werden zusammengeführt. Existiert
 //     eine Datei/ein Symlink schon, wird über den Ereigniskanal nachgefragt
 //     (überschreiben, überspringen, alle, keine, alle wenn neuer, alle wenn
-//     größer, abbrechen). Fehler einzelner Einträge brechen nicht ab.
+//     größer, abbrechen). Seit Build 94 wartet der Eintrag dafür in einer
+//     Warteschlange, alles andere wird im Hintergrund weiterkopiert
+//     (filemanager_conflict.go). Fehler einzelner Einträge brechen nicht ab.
 //  3. Jede Datei wird als exklusive Temp-Datei mit Rechten 0600
 //     geschrieben und erst am Ende auf den Zielnamen umbenannt (siehe
 //     copyData). Neue Verzeichnisse sind währenddessen 0700; ihre echten
-//     Rechte setzt finishDirs am Ende. Rechte/Zeit-Fehler werden ignoriert
-//     (manche Hoster verbieten chmod) - außer bei privaten Dateien.
+//     Rechte setzt finishDirs am Ende. Rechte/Zeit-Fehler brechen nichts
+//     ab (manche Hoster verbieten chmod/setstat) - außer bei privaten
+//     Dateien. Seit 2026-12-08 werden sie gezählt (copyResult.attrFailures,
+//     Hinweis in der Meldung, erster Fehler und Summe im Log) statt still
+//     verworfen. Am Ziel schon vorhandene Verzeichnisse (mergedDirs)
+//     bekommen am Ende ebenfalls die Zeit der Quelle, aber nie neue Rechte.
 //  4. Schutz vor bösartigen Servern: Namen mit "/", "\" oder
 //     Steuerzeichen werden abgelehnt, Zielpfade müssen im Zielverzeichnis
 //     liegen, Größen werden überlaufsicher addiert, Anzahl und Tiefe der
@@ -36,10 +46,11 @@
 // filemanager_progress.go (Build 92).
 //
 // Die Funktion kennt keine Oberfläche: Sie meldet Fortschritt, Rückfragen
-// und das Ergebnis als copyEvent und wartet bei Rückfragen auf eine Antwort.
+// und das Ergebnis als copyEvent; auf die Antwort einer Rückfrage wartet nur
+// der Auflöser der Warteschlange, nicht das übrige Kopieren (Build 94).
 //
 // @author Kurt Ingwer
-// @date   2026-11-30 12:47
+// @date   2026-12-08 11:26
 package main
 
 import (
@@ -206,6 +217,12 @@ type copyRequest struct {
 	safeLinksOnly bool
 	// Protokoll (z. B. entfernte Temp-Dateien; nil = nichts protokollieren)
 	logf func(format string, args ...interface{})
+	// Letzter gemeldeter Fortschritt zum Abholen durch die Oberfläche,
+	// während eine Rückfrage offen ist (Build 94; nil = nicht ablegen)
+	progressBox *copyProgressBox
+	// Direktübertragung (Build 94, filemanager_direct.go): Plan aus der
+	// bestandenen Vorprüfung (nil = alles über lokal). runCopy räumt ihn auf
+	direct *directPlan
 }
 
 // copyConflictAnswer ist die Antwort auf "Ziel existiert schon".
@@ -246,6 +263,25 @@ type copyProgress struct {
 	removingDirs bool
 	removedDirs  int
 	removeTotal  int
+	// Weg der Daten (Build 94, Anzeige im Fortschritt; T4 setzt später
+	// „über remote“ per setRoute)
+	route copyRoute
+	// So viele Rückfragen warten noch in der Schlange (ohne die gerade
+	// gestellte; Build 94)
+	queuedConflicts int
+	// Direktweg (Build 94): rsync baut noch die Dateiliste auf, noch keine
+	// Ausgabe
+	listing bool
+	// Direktweg (2026-12-08): Gegenprobe über die eigene Verbindung zum
+	// Ziel läuft; geprüfte und gesamte Verzeichnisse (verifyDirect)
+	verifying    bool
+	verifiedDirs int
+	verifyTotal  int
+	// Laufende Nummer der Meldung (emitProgressLocked, ab 1; 0 = nicht
+	// gemeldet). Die Oberfläche verwirft ältere Stände: Während einer
+	// offenen Rückfrage sammeln sich im Ereigniskanal alte Meldungen, die
+	// nach der Antwort sonst den Balken zurückspringen ließen (2026-12-08)
+	seq uint64
 }
 
 // copyConflictInfo beschreibt Quelle und vorhandenes Ziel einer Rückfrage.
@@ -275,6 +311,20 @@ type copyResult struct {
 	failures []copyFailure
 	// Vom Nutzer abgebrochen
 	cancelled bool
+	// Direktweg (Build 94): davon über remote übertragene und per
+	// Gegenprobe belegte Dateien (inkl. Symlinks) und Bytes
+	directFiles int
+	directBytes int64
+	// Direktweg war geplant, fiel aber zur Laufzeit aus (z. B. Kopfprüfung
+	// gescheitert); directOK = kein Ausfall
+	directReason directReason
+	// Esc kam, während rsync lief (Build 94): Schon fertig übertragene
+	// Dateien bleiben am Ziel, gezählt wird nichts (siehe runDirect)
+	directInterrupted bool
+	// Einträge, deren Änderungszeit oder Rechte das Ziel nicht setzen ließ
+	// (setstat verweigert; kein Kopierfehler, nur ein Hinweis - Bugfix
+	// 2026-12-08, siehe noteAttrFailure)
+	attrFailures int
 }
 
 // copyEvent ist eine Meldung des Kopiervorgangs an die Oberfläche. Genau
@@ -314,8 +364,10 @@ type copyRun struct {
 	answers  <-chan copyConflictAnswer
 	progress copyProgress
 	lastSent time.Time
-	policy   copyOverwritePolicy
-	result   copyResult
+	// Regel für alle weiteren Rückfragen; seit Build 94 nur unter r.mu
+	// (der Auflöser setzt sie, dispatch liest sie: currentPolicy/setPolicy)
+	policy copyOverwritePolicy
+	result copyResult
 	// Oberste Einträge mit Fehler oder Übersprungenem
 	incomplete map[string]bool
 	// Verzeichnisse (rel), deren Inhalt übersprungen wird
@@ -323,6 +375,13 @@ type copyRun struct {
 	// Neu angelegte Verzeichnisse (Rechte/Zeit am Ende setzen; nur die,
 	// deren dirJob gelungen ist)
 	createdDirs []copyNode
+	// Am Ziel schon vorhandene, zusammengeführte Verzeichnisse (echtes
+	// Verzeichnis laut Lstat bzw. Ziel-Liste, kein Symlink): finishDirs setzt
+	// am Ende NUR ihre Zeit auf die der Quelle, nie die Rechte (Bugfix
+	// 2026-12-08: sonst trug jedes in einen vorhandenen Baum kopierte
+	// Verzeichnis die Uhrzeit der Kopie, z. B. bei F6 nach Abbruch und
+	// erneutem Start); nur dispatch schreibt
+	mergedDirs []finishDir
 	// Aufträge "Verzeichnis anlegen" dieses Laufs (rel -> Auftrag); die
 	// Map nur in dispatch, finishDirs und removeMovedDirs (nach dirWG.Wait)
 	dirJobs map[string]*dirJob
@@ -368,6 +427,8 @@ type copyRun struct {
 	progressPending bool
 	progressGen     uint64
 	progressClosed  bool
+	// Nummer der zuletzt gemeldeten Fortschrittsmeldung (copyProgress.seq)
+	progressSeq uint64
 	// Hält alle Arbeiter an (Abbruch per Rückfrage oder Fehler des Kontexts)
 	cancel context.CancelFunc
 	// Gebündeltes mkdir (Build 92, filemanager_dirbatch.go), nur dispatch:
@@ -382,18 +443,45 @@ type copyRun struct {
 	// Bündel für den Rest des Laufs aus (runDirBatch, eigene Goroutine:
 	// mkdir hat nachweislich einen anderen Baum gesehen als SFTP)
 	batchOff atomic.Bool
+	// Warteschlange der Rückfragen (Build 94, filemanager_conflict.go):
+	// dispatch legt hinein, der Auflöser (resolveQueue) nimmt heraus
+	queue *conflictQueue
+	// Zielschlüssel (looseTargetKey), die schon durch die Schlange liefen;
+	// nur dispatch
+	queuedKeys map[string]bool
+	// Übertragungen, die der Auflöser an die Arbeiter gab (nur der Auflöser
+	// ruft Add und Wait, die Arbeiter Done)
+	queueJobs sync.WaitGroup
+	// Direktweg (Build 94): Verzeichnisse (rel), in denen der Scan Unsicheres
+	// fand (unsicherer Name, Lese- oder Lstat-Fehler); nur assemble schreibt
+	uncleanDirs map[string]bool
+	// Direktweg: per Gegenprobe belegte Verzeichnisse (finishDirs setzt ihre
+	// Originalrechte, rsync legte sie mit 0700 an); nur runDirect schreibt
+	directDirs []copyNode
+	// Direktweg (Sicherheitsfix 2026-12-08): oberste Verzeichnisse, die
+	// claimDirectTops vor rsync exklusiv mit 0700 angelegt hat (Name des
+	// obersten Eintrags); nur runDirect schreibt, finishDirs liest danach
+	directTops map[string]bool
+	// Direktweg: Besitzer dieser Verzeichnisse (Bezug für alle späteren
+	// Prüfungen am Ziel); nur runDirect schreibt
+	directOwner directOwner
 }
 
 // runCopy führt einen Kopierauftrag aus und meldet am Ende genau ein
 // copyEvent mit result. Abbruch über ctx oder die Antwort copyAnswerAbort.
 // Beim Verschieben auf demselben Konto werden oberste Einträge zuerst per
-// Umbenennen verschoben (renameMoved); nur der Rest wird kopiert.
+// Umbenennen verschoben (renameMoved); nur der Rest wird kopiert. Mit
+// req.direct läuft nach dem Erfassen zuerst der Direktweg (runDirect,
+// Build 94), danach der Rest über lokal. Zum Schluss: liegen gebliebene
+// Temp-Dateien löschen, DANN Rechte/Zeiten der Verzeichnisse setzen
+// (finishDirs, Reihenfolge seit 2026-12-08), Summenzeile der nicht
+// übernommenen Zeiten/Rechte ins Log.
 //
 // @param ctx - Abbruch-Kontext
 // @param req - Auftrag
 // @param events - Kanal für Fortschritt, Rückfragen und Ergebnis
 // @param answers - Kanal für Antworten auf Rückfragen
-// @date   2026-12-01 16:05
+// @date   2026-12-08 11:26
 func runCopy(ctx context.Context, req copyRequest, events chan<- copyEvent, answers <-chan copyConflictAnswer) {
 	run, cancel := newCopyRun(ctx, req, events, answers)
 	defer cancel()
@@ -404,7 +492,8 @@ func runCopy(ctx context.Context, req copyRequest, events chan<- copyEvent, answ
 	nodes := run.scan()
 	run.setScanning(false)
 	if run.limitHit {
-		// Grenze erreicht: gar nichts kopieren (schon Umbenanntes ist fertig)
+		// Grenze erreicht: gar nichts kopieren (schon Umbenanntes ist fertig;
+		// ein Direktweg-Plan räumt runDirect auf)
 		nodes = nil
 		run.incomplete = map[string]bool{}
 		for _, name := range req.names {
@@ -414,9 +503,16 @@ func runCopy(ctx context.Context, req copyRequest, events chan<- copyEvent, answ
 		}
 	}
 	run.sendProgress(true)
+	// Direktübertragung (Build 94): was sie nicht belegt übertragen hat,
+	// läuft danach über lokal; ohne Plan bleibt nodes unverändert
+	nodes = run.runDirect(nodes)
 	run.copyAll(nodes)
-	run.finishDirs()
+	// Erst liegen gebliebene Temp-Dateien löschen, dann die Zeiten der
+	// Verzeichnisse setzen: Jedes Löschen ändert die Zeit des
+	// Elternverzeichnisses (Bugfix 2026-12-08)
 	run.removeStaleTemps()
+	run.finishDirs()
+	run.logAttrFailures()
 	if req.move && !run.result.cancelled {
 		run.removeMovedDirs()
 	}
@@ -443,27 +539,32 @@ func runCopy(ctx context.Context, req copyRequest, events chan<- copyEvent, answ
 // @param answers - Kanal für Antworten auf Rückfragen
 // @return *copyRun - Zustand
 // @return context.CancelFunc - beendet den eigenen Kontext des Vorgangs
-// @date   2026-11-13 09:08
+// @date   2026-12-07 12:56
 func newCopyRun(ctx context.Context, req copyRequest, events chan<- copyEvent, answers <-chan copyConflictAnswer) (*copyRun, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
 	run := &copyRun{
-		ctx:        ctx,
-		cancel:     cancel,
-		dstDirs:    map[string]*targetListing{},
-		assigned:   map[string]bool{},
-		req:        req,
-		events:     events,
-		answers:    answers,
-		incomplete: map[string]bool{},
-		skipDirs:   map[string]bool{},
-		sameDirs:   map[string]bool{},
-		renamed:    map[string]bool{},
-		dirJobs:    map[string]*dirJob{},
-		dirSlots:   make(chan struct{}, max(copyParallel, 1)),
-		dirPending: make(chan struct{}, copyMaxPendingDirs),
-		batchJobs:  map[string]*dirJob{},
-		batchSkip:  map[string]bool{},
+		ctx:         ctx,
+		cancel:      cancel,
+		dstDirs:     map[string]*targetListing{},
+		assigned:    map[string]bool{},
+		req:         req,
+		events:      events,
+		answers:     answers,
+		incomplete:  map[string]bool{},
+		skipDirs:    map[string]bool{},
+		sameDirs:    map[string]bool{},
+		renamed:     map[string]bool{},
+		dirJobs:     map[string]*dirJob{},
+		dirSlots:    make(chan struct{}, max(copyParallel, 1)),
+		dirPending:  make(chan struct{}, copyMaxPendingDirs),
+		batchJobs:   map[string]*dirJob{},
+		batchSkip:   map[string]bool{},
+		queue:       newConflictQueue(copyMaxPendingConflicts),
+		queuedKeys:  map[string]bool{},
+		uncleanDirs: map[string]bool{},
 	}
+	// Weg der Daten für die Anzeige (Build 94)
+	run.progress.route = transferRouteFor(req.src, req.dst)
 	return run, cancel
 }
 
@@ -559,19 +660,34 @@ func (r *copyRun) markIncomplete(top string) {
 }
 
 // copyAll kopiert die erfassten Einträge: dispatch geht sie der Reihe nach
-// durch, copyParallel Arbeiter übertragen die Dateien gleichzeitig. Kehrt
-// erst zurück, wenn alle Arbeiter fertig sind. Ein schon beim Erfassen
-// beendeter Kontext gilt ebenfalls als Abbruch (sonst bliebe bei einem
-// Abbruch vor dem ersten erfassten Eintrag die Liste leer und der Vorgang
-// gälte als erfolgreich).
+// durch, copyParallel Arbeiter übertragen die Dateien gleichzeitig, der
+// Auflöser (resolveQueue, Build 94) stellt die Rückfragen der wartenden
+// Einträge. Kehrt erst zurück, wenn die Warteschlange leer und alle
+// Arbeiter fertig sind - finishDirs und removeMovedDirs laufen also erst
+// danach (Elternverzeichnisse wartender Einträge bleiben so lange offen).
+// Ein schon beim Erfassen beendeter Kontext gilt ebenfalls als Abbruch
+// (sonst bliebe bei einem Abbruch vor dem ersten erfassten Eintrag die
+// Liste leer und der Vorgang gälte als erfolgreich).
 //
 // @param nodes - Erfasste Einträge
-// @date   2026-11-13 09:08
+// @date   2026-12-07 12:56
 func (r *copyRun) copyAll(nodes []copyNode) {
 	jobs, wait := r.startWorkers()
+	resolved := make(chan struct{})
+	go func() {
+		defer close(resolved)
+		r.resolveQueue(jobs)
+	}()
 	if !r.dispatch(nodes, jobs) || r.ctx.Err() != nil {
 		// Abbruch: laufende Übertragungen anhalten (Temp-Dateien werden
 		// dabei gelöscht)
+		r.setCancelled()
+	}
+	// Keine neuen wartenden Einträge mehr; der Auflöser erledigt den Rest
+	r.queue.close()
+	<-resolved
+	if r.ctx.Err() != nil {
+		// Esc in einer Rückfrage oder während der Auflöser arbeitete
 		r.setCancelled()
 	}
 	close(jobs)
@@ -580,16 +696,17 @@ func (r *copyRun) copyAll(nodes []copyNode) {
 	r.dirWG.Wait()
 }
 
-// dispatch geht die erfassten Einträge der Reihe nach durch: Verzeichnisse,
-// Symlinks und Rückfragen erledigt er selbst, Dateien übergibt er den
-// Arbeitern. Verzeichnisse, die ein gebündeltes mkdir anlegt (Build 92,
+// dispatch geht die erfassten Einträge der Reihe nach durch: Verzeichnisse
+// und Symlinks erledigt er selbst, Dateien übergibt er den Arbeitern,
+// Einträge mit Rückfrage legt er in die Warteschlange (Build 94) und macht
+// sofort weiter. Verzeichnisse, die ein gebündeltes mkdir anlegt (Build 92,
 // planDirBatch), übernehmen nur dessen Auftrag - ihr Teilbaum ist neu, am
 // Ziel muss nichts abgefragt werden.
 //
 // @param nodes - Erfasste Einträge
 // @param jobs - Aufträge an die Arbeiter
 // @return bool - false = Vorgang abgebrochen
-// @date   2026-11-30 12:47
+// @date   2026-12-07 12:56
 func (r *copyRun) dispatch(nodes []copyNode, jobs chan<- copyJob) bool {
 	for i, node := range nodes {
 		if r.ctx.Err() != nil {
@@ -671,8 +788,11 @@ func (r *copyRun) dispatch(nodes []copyNode, jobs chan<- copyJob) bool {
 // @param dstPath - Zielpfad
 // @param existing - vorhandenes Ziel (nur wenn exists)
 // @param exists - Ziel vorhanden?
+// Ein vorhandenes Verzeichnis merkt sich copyDir in mergedDirs: finishDirs
+// setzt am Ende seine Zeit auf die der Quelle (seit 2026-12-08).
+//
 // @param rest - die folgenden erfassten Einträge (Teilbaum am Anfang)
-// @date   2026-11-16 22:48
+// @date   2026-12-08 11:26
 func (r *copyRun) copyDir(node copyNode, dstPath string, existing os.FileInfo, exists bool, rest []copyNode) {
 	if exists {
 		if !existing.IsDir() {
@@ -687,6 +807,10 @@ func (r *copyRun) copyDir(node copyNode, dstPath string, existing os.FileInfo, e
 		if parent := r.parentDirJob(node); parent != nil {
 			r.dirJobs[node.rel] = parent
 		}
+		// existing stammt aus Lstat bzw. der Ziel-Liste (ReadDir folgt
+		// keinem Symlink): IsDir heißt echtes Verzeichnis. finishDirs prüft
+		// vor dem Setzen der Zeit trotzdem erneut per Lstat
+		r.mergedDirs = append(r.mergedDirs, finishDir{node: node, merged: true})
 		r.rememberMovedDir(node)
 		return
 	}
@@ -702,65 +826,80 @@ func (r *copyRun) copyDir(node copyNode, dstPath string, existing os.FileInfo, e
 }
 
 // copySymlink legt den Symlink am Ziel neu an (gleiches Linkziel); vom
-// Server auf den PC (safeLinksOnly) wird er nur gemeldet.
+// Server auf den PC (safeLinksOnly) wird er nur gemeldet. Existiert das Ziel
+// und gilt „fragen“, wartet er in der Schlange (Build 94).
 //
 // @return bool - false = Vorgang abgebrochen
-// @date   2026-11-30 12:47
+// @date   2026-12-07 12:56
 func (r *copyRun) copySymlink(node copyNode, srcPath, dstPath string, existing os.FileInfo, exists bool) bool {
-	defer r.countDone(node, 0)
-	// Anlegen macht dispatch selbst: so lange gilt der Symlink als laufend
-	defer r.endActive(r.beginActive(srcPath))
 	if r.req.safeLinksOnly {
 		// Server -> PC: Symlinks gar nicht anlegen. Ein Linkziel lässt sich
 		// als Text nicht sicher prüfen - es kann auf schon vorhandene
 		// Einträge im Zielordner zeigen (".ssh" in ~) oder über dort
 		// liegende Symlinks hinausführen
 		r.fail(node, srcPath, errUnsafeSymlink)
+		r.countDone(node, 0)
 		return true
 	}
-	if !r.parentDirJob(node).wait() {
+	parent := r.parentDirJob(node)
+	if !parent.wait() {
 		// Elternverzeichnis nicht angelegt: übersprungen
+		r.countDone(node, 0)
 		return true
 	}
 	target, err := r.req.src.ReadLink(srcPath)
 	if err != nil {
 		r.fail(node, srcPath, err)
+		r.countDone(node, 0)
 		return true
 	}
-	if exists {
-		overwrite, ok := r.resolveConflict(node, dstPath, existing)
-		if !ok {
-			return false
-		}
-		if !overwrite {
-			return true
-		}
+	switch r.conflictStep(node, dstPath, existing, exists) {
+	case stepSkip:
+		r.countDone(node, 0)
+		return true
+	case stepQueue:
+		return r.enqueueConflict(pendingConflict{node: node, isLink: true, linkTarget: target, parent: parent})
 	}
-	// Erst unter Temp-Namen anlegen, dann in einem Schritt umbenennen
-	// (ersetzt ein vorhandenes Ziel, ohne ihm zu folgen)
+	r.placeSymlink(node, srcPath, dstPath, target)
+	return true
+}
+
+// placeSymlink legt einen Symlink unter einem Temp-Namen an und benennt ihn
+// in einem Schritt auf den Zielnamen um (ersetzt ein vorhandenes Ziel, ohne
+// ihm zu folgen); beim Verschieben wird danach die Quelle gelöscht. Zählt
+// den Eintrag als erledigt. Aus dispatch und aus dem Auflöser.
+//
+// @param node - Symlink
+// @param srcPath - Pfad in der Quelle
+// @param dstPath - Zielpfad
+// @param target - Linkziel
+// @date   2026-12-07 12:56
+func (r *copyRun) placeSymlink(node copyNode, srcPath, dstPath, target string) {
+	defer r.countDone(node, 0)
+	// Anlegen läuft: so lange gilt der Symlink als laufend
+	defer r.endActive(r.beginActive(srcPath))
 	tmp := tempCopyName(dstPath)
 	if err := r.req.dst.Symlink(target, tmp); err != nil {
 		r.fail(node, dstPath, err)
-		return true
+		return
 	}
 	if err := r.req.dst.RenameOverwrite(tmp, dstPath); err != nil {
 		_ = r.req.dst.Remove(tmp)
 		r.fail(node, dstPath, err)
-		return true
+		return
 	}
 	r.mu.Lock()
 	r.result.files++
 	r.mu.Unlock()
 	r.removeMovedSource(node, srcPath)
-	return true
 }
 
-// copyRegular prüft eine Datei (Typ, vorhandenes Ziel, Rückfrage) und
-// übergibt sie einem Arbeiter, der sie samt Rechten und Änderungszeit
-// überträgt.
+// copyRegular prüft eine Datei (Typ, vorhandenes Ziel) und übergibt sie
+// einem Arbeiter, der sie samt Rechten und Änderungszeit überträgt. Braucht
+// sie eine Rückfrage, wartet sie in der Schlange (Build 94).
 //
 // @return bool - false = Vorgang abgebrochen
-// @date   2026-10-23 19:44
+// @date   2026-12-07 12:56
 func (r *copyRun) copyRegular(node copyNode, srcPath, dstPath string, existing os.FileInfo, exists bool, jobs chan<- copyJob) bool {
 	if !node.info.Mode().IsRegular() {
 		// Gerätedateien, Pipes, Sockets: nicht kopierbar
@@ -768,15 +907,12 @@ func (r *copyRun) copyRegular(node copyNode, srcPath, dstPath string, existing o
 		r.countDone(node, 0)
 		return true
 	}
-	if exists {
-		overwrite, ok := r.resolveConflict(node, dstPath, existing)
-		if !ok {
-			return false
-		}
-		if !overwrite {
-			r.countDone(node, node.info.Size())
-			return true
-		}
+	switch r.conflictStep(node, dstPath, existing, exists) {
+	case stepSkip:
+		r.countDone(node, node.info.Size())
+		return true
+	case stepQueue:
+		return r.enqueueConflict(pendingConflict{node: node, parent: r.parentDirJob(node)})
 	}
 	// Übertragen (und beim Verschieben danach die Quelle löschen) macht
 	// ein Arbeiter - siehe transfer
@@ -808,8 +944,11 @@ func (r *copyRun) copyRegular(node copyNode, srcPath, dstPath string, existing o
 // @param srcPath - Quelle
 // @param dstPath - Ziel
 // @param info - Infos der Quelle (Rechte, Zeit)
+// Verweigert das Ziel Rechte/Zeit, gilt die Datei trotzdem als kopiert;
+// das zählt noteAttrFailure (seit 2026-12-08, vorher still verworfen).
+//
 // @return error - Fehler beim Lesen/Schreiben oder ctx.Err()
-// @date   2026-10-24 20:10
+// @date   2026-12-08 11:26
 func (r *copyRun) copyData(srcPath, dstPath string, info os.FileInfo) (err error) {
 	reader, err := r.req.src.OpenRead(srcPath)
 	if err != nil {
@@ -873,10 +1012,18 @@ func (r *copyRun) copyData(srcPath, dstPath string, info os.FileInfo) (err error
 			return err
 		}
 	}
-	// Rechte und Zeit übernehmen (gleichzeitig, die Datei ist geschlossen);
-	// Fehler ignorieren (eingeschränkte Hoster)
-	setAttributes(r.req.dst, tmp, perm, info.ModTime())
-	return r.req.dst.RenameOverwrite(tmp, dstPath)
+	// Rechte und Zeit übernehmen (gleichzeitig, die Datei ist geschlossen).
+	// Ein Fehler hier bricht nichts ab (eingeschränkte Hoster), wird aber
+	// gezählt - erst nach gelungenem Umbenennen, denn scheitert das, ist es
+	// ohnehin ein Kopierfehler (z. B. Verbindung weg)
+	attrErr := setAttributes(r.req.dst, tmp, perm, info.ModTime())
+	if err := r.req.dst.RenameOverwrite(tmp, dstPath); err != nil {
+		return err
+	}
+	if attrErr != nil {
+		r.noteAttrFailure(dstPath, attrErr)
+	}
+	return nil
 }
 
 // fsAcceptsName meldet, ob ein Dateisystem einen Namen unverändert anlegen
@@ -949,64 +1096,19 @@ func (c *copyCountingWriter) add(n int) {
 	c.run.sendProgressLocked(false)
 }
 
-// resolveConflict entscheidet, ob ein vorhandenes Ziel überschrieben wird -
-// nach geltender Regel oder per Rückfrage.
-//
-// @return bool - überschreiben?
-// @return bool - false = Vorgang abgebrochen
-// @date   2026-10-21 21:03
-func (r *copyRun) resolveConflict(node copyNode, dstPath string, existing os.FileInfo) (bool, bool) {
-	if existing.IsDir() {
-		r.fail(node, dstPath, errTargetTypeMismatch)
-		return false, true
-	}
-	if r.policy == policyAsk {
-		answer, ok := r.ask(dstPath, node.info, existing)
-		if !ok {
-			r.setCancelled()
-			return false, false
-		}
-		switch answer {
-		case copyAnswerOverwrite:
-			return true, true
-		case copyAnswerSkip:
-			r.markIncomplete(node.top)
-			return false, true
-		case copyAnswerOverwriteAll:
-			r.policy = policyAll
-		case copyAnswerSkipAll:
-			r.policy = policyNone
-		case copyAnswerOverwriteNewer:
-			r.policy = policyNewer
-		case copyAnswerOverwriteLarger:
-			r.policy = policyLarger
-		}
-	}
-	overwrite := false
-	switch r.policy {
-	case policyAll:
-		overwrite = true
-	case policyNewer:
-		// Sekundengenau vergleichen (SFTP überträgt nur ganze Sekunden)
-		overwrite = node.info.ModTime().Truncate(time.Second).After(existing.ModTime().Truncate(time.Second))
-	case policyLarger:
-		overwrite = node.info.Size() > existing.Size()
-	}
-	if !overwrite {
-		r.markIncomplete(node.top)
-	}
-	return overwrite, true
-}
-
-// ask stellt eine Rückfrage und wartet auf die Antwort.
+// ask stellt eine Rückfrage und wartet auf die Antwort. Seit Build 94 ruft
+// nur der Auflöser der Warteschlange sie auf (resolveQueue); das übrige
+// Kopieren läuft währenddessen weiter. Vorher wird der Fortschritt sofort
+// gemeldet, damit die Oberfläche die Zahl der wartenden Rückfragen kennt.
 //
 // @return copyConflictAnswer - Antwort
 // @return bool - false bei Abbruch (Antwort oder Kontext)
-// @date   2026-10-21 21:03
+// @date   2026-12-07 12:56
 func (r *copyRun) ask(dstPath string, src, dst os.FileInfo) (copyConflictAnswer, bool) {
 	event := copyEvent{conflict: dstPath, conflictInfo: copyConflictInfo{
 		srcSize: src.Size(), dstSize: dst.Size(), srcTime: src.ModTime(), dstTime: dst.ModTime(),
 	}}
+	r.sendProgress(true)
 	select {
 	case r.events <- event:
 	case <-r.ctx.Done():
@@ -1025,26 +1127,174 @@ func (r *copyRun) ask(dstPath string, src, dst os.FileInfo) (copyConflictAnswer,
 // wieder überschrieben wird und Rechte ohne x-Bit am Elternverzeichnis den
 // Weg zu den Unterverzeichnissen nicht versperren. Alle Verzeichnisse einer
 // Ebene laufen gleichzeitig (sonst bei vielen Verzeichnissen und hoher
-// Latenz minutenlanges Warten).
+// Latenz minutenlanges Warten). Seit Build 94 auch die per Gegenprobe
+// belegten Verzeichnisse des Direktwegs (directDirs); vor jeder Ebene prüft
+// finishDirectLevel deren oberste Verzeichnisse (Sicherheitsfix
+// 2026-12-08: sonst folgte setstat nach einem Austausch des obersten
+// Verzeichnisses einem untergeschobenen Symlink).
 //
-// @date   2026-10-24 20:10
+// Seit 2026-12-08 zusätzlich die am Ziel schon vorhandenen Verzeichnisse
+// (mergedDirs): nur die Zeit, nie die Rechte - es sind nicht unsere
+// Verzeichnisse. Wie rsync -t: die Zeit der Quelle beim Erfassen, auch wenn
+// dieser Lauf darin nichts geändert hat (ein Vergleich „hat sich die
+// Zielzeit geändert?“ taugt nicht: SFTP liefert nur ganze Sekunden, und die
+// Prüfdatei von sameEntry ändert die Zeit selbst). Grenze: Nach einem
+// abgebrochenen F6 tragen die Quellverzeichnisse schon die Zeit des
+// Löschens - ein zweiter Lauf übernimmt diese. Nach einem Abbruch bleiben
+// vorhandene Verzeichnisse unberührt:
+// Ihr Inhalt ist dann nur teilweise kopiert, die Zeit der Quelle wäre
+// irreführend (und Esc soll schnell wirken); ein neuer Lauf setzt sie.
+// Fehler beim Setzen zählt noteAttrFailure; ist die Verbindung zum Ziel
+// dabei verloren, ist das ein echter Fehler (fail), und die übrigen
+// Verzeichnisse werden nur noch als unvollständig vermerkt.
+// Aufrufen erst, wenn copyAll fertig ist (alle Arbeiter, Auflöser der
+// Warteschlange und Verzeichnisaufträge) und removeStaleTemps gelaufen ist.
+//
+// @author Kurt Ingwer
+// @date   2026-12-08 23:55
 func (r *copyRun) finishDirs() {
-	levels := map[int][]copyNode{}
+	levels := map[int][]finishDir{}
 	deepest := 0
+	add := func(node copyNode) {
+		depth := strings.Count(node.rel, "/")
+		levels[depth] = append(levels[depth], finishDir{node: node})
+		deepest = max(deepest, depth)
+	}
 	for _, node := range r.createdDirs {
 		if !r.dirJobs[node.rel].succeeded() {
 			continue
 		}
+		add(node)
+	}
+	// Direktweg (Build 94): rsync legte ALLE Verzeichnisse mit 0700 an
+	// (--chmod=D0700); hier bekommen die verifizierten ihre Originalrechte.
+	// Sie laufen getrennt (direct), weil vor jeder Ebene ihr oberstes
+	// Verzeichnis geprüft wird (finishDirectLevel, Sicherheitsfix 2026-12-08)
+	directLevels := map[int][]copyNode{}
+	for _, node := range r.directDirs {
 		depth := strings.Count(node.rel, "/")
-		levels[depth] = append(levels[depth], node)
+		directLevels[depth] = append(directLevels[depth], node)
 		deepest = max(deepest, depth)
 	}
-	for depth := deepest; depth >= 0; depth-- {
-		forEachParallel(levels[depth], func(node copyNode) {
-			dstPath := path.Join(r.req.dstDir, node.rel)
-			setAttributes(r.req.dst, dstPath, node.info.Mode().Perm(), node.info.ModTime())
-		})
+	if r.ctx.Err() == nil {
+		for _, d := range r.mergedDirs {
+			// Unter einem gescheiterten neuen Elternverzeichnis (geerbter
+			// Auftrag) nie etwas anfassen
+			if !r.dirJobs[d.node.rel].succeeded() || r.underSkippedDir(d.node.rel) {
+				continue
+			}
+			depth := strings.Count(d.node.rel, "/")
+			levels[depth] = append(levels[depth], d)
+			deepest = max(deepest, depth)
+		}
 	}
+	for depth := deepest; depth >= 0; depth-- {
+		level := levels[depth]
+		if len(directLevels[depth]) > 0 {
+			level = append(level, r.finishDirectLevel(directLevels[depth])...)
+		}
+		forEachParallel(level, r.finishDir)
+	}
+}
+
+// finishDirectLevel prüft vor dem Setzen der Rechte einer Ebene von
+// Direktweg-Verzeichnissen deren oberste Verzeichnisse frisch per Lstat
+// (directTopsIntact: echtes Verzeichnis, genau 0700, Besitzer aus
+// claimDirectTops). Nur dann liegt alles darunter noch in dem Baum, den
+// rsync für uns angelegt hat; sonst folgte das setstat (SFTP folgt
+// Symlinks) einem untergeschobenen Link oder träfe einen fremden Ordner.
+// Verzeichnisse unter einem nicht mehr intakten obersten Verzeichnis
+// werden nicht angefasst und zählen als nicht übernommen
+// (noteAttrFailure). Ohne Verbindung zum Ziel: alle unverändert an
+// finishDir (das vermerkt „unvollständig“ ohne Anfrage).
+// Sicherheitsfix 2026-12-08 (Abschluss-Review Build 94, Fund 1).
+//
+// @param nodes - Direktweg-Verzeichnisse einer Ebene
+// @return []finishDir - die freigegebenen Verzeichnisse
+// @author Kurt Ingwer
+// @date   2026-12-08 23:55
+func (r *copyRun) finishDirectLevel(nodes []copyNode) []finishDir {
+	out := make([]finishDir, 0, len(nodes))
+	var intact map[string]bool
+	if !fsConnectionLost(r.req.dst) {
+		tops := make([]string, 0, len(nodes))
+		for _, node := range nodes {
+			tops = append(tops, node.top)
+		}
+		intact = r.directTopsIntact(tops)
+	}
+	if fsConnectionLost(r.req.dst) {
+		// Verbindung weg (auch während der Prüfung): finishDir vermerkt
+		// „unvollständig“, ohne weitere Anfrage und ohne setstat
+		for _, node := range nodes {
+			out = append(out, finishDir{node: node})
+		}
+		return out
+	}
+	for _, node := range nodes {
+		if !intact[node.top] {
+			r.noteAttrFailure(path.Join(r.req.dstDir, node.rel), errDirectTopChanged)
+			continue
+		}
+		out = append(out, finishDir{node: node})
+	}
+	return out
+}
+
+// finishDir ist ein Verzeichnis, das finishDirs abschließt.
+type finishDir struct {
+	node copyNode
+	// true = am Ziel schon vorhanden (mergedDirs): nur die Zeit setzen
+	merged bool
+}
+
+// finishDir schließt ein Verzeichnis ab: neu angelegte bzw. per Direktweg
+// belegte bekommen Rechte und Zeit der Quelle, vorhandene (merged) nur die
+// Zeit - und nur, wenn am Pfad laut Lstat weiterhin ein echtes Verzeichnis
+// steht (kein inzwischen untergeschobener Symlink; verschwunden = still
+// übergehen); stimmt die Zeit schon, entfällt das Setzen. Darf gleichzeitig
+// laufen (forEachParallel).
+//
+// @param d - Verzeichnis
+// @date   2026-12-08 11:26
+func (r *copyRun) finishDir(d finishDir) {
+	node := d.node
+	if fsConnectionLost(r.req.dst) {
+		// Verbindung weg (Fehler schon vermerkt): nicht für jedes weitere
+		// Verzeichnis einen eigenen Fehler sammeln
+		r.markIncomplete(node.top)
+		return
+	}
+	dstPath := path.Join(r.req.dstDir, node.rel)
+	var err error
+	if d.merged {
+		info, lerr := r.req.dst.Lstat(dstPath)
+		switch {
+		case errors.Is(lerr, os.ErrNotExist):
+			return
+		case lerr != nil:
+			err = lerr
+		case !info.IsDir():
+			// Kein echtes Verzeichnis mehr (z. B. Symlink): nie anfassen
+			return
+		case info.ModTime().Equal(node.info.ModTime()):
+			// Zeit stimmt schon: nichts zu tun
+			return
+		default:
+			mtime := node.info.ModTime()
+			err = r.req.dst.Chtimes(dstPath, mtime, mtime)
+		}
+	} else {
+		err = setAttributes(r.req.dst, dstPath, node.info.Mode().Perm(), node.info.ModTime())
+	}
+	if err == nil {
+		return
+	}
+	if fsLostAfter(r.req.dst, err) {
+		r.fail(node, dstPath, err)
+		return
+	}
+	r.noteAttrFailure(dstPath, err)
 }
 
 // skipDir merkt ein Verzeichnis, dessen Inhalt übersprungen wird.

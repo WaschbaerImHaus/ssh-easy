@@ -19,12 +19,15 @@
 //     Fehlermeldungen bleibt also gleich, egal in welcher Reihenfolge die
 //     Arbeiter fertig wurden.
 //
+// Für den Direktweg (Build 94) merkt assemble Verzeichnisse mit unsicherem
+// Inhalt (markUnclean).
+//
 // Abbruch (Esc) wirkt sofort: Die Arbeiter nehmen nach einem beendeten
 // Kontext keine Verzeichnisse mehr an; laufende Anfragen kehren nach einer
 // Rundreise zurück.
 //
 // @author Kurt Ingwer
-// @date   2026-11-15 15:03
+// @date   2026-12-07 13:20
 package main
 
 import (
@@ -321,6 +324,19 @@ func (r *copyRun) fetchEntry(e *scanEntry, q *prefetchQueue[*scanEntry]) {
 	q.push(next...)
 }
 
+// markUnclean merkt für den Direktweg (Build 94) ein Verzeichnis, in dem
+// der Scan Unsicheres fand: Es darf dann nicht als Ganzes an rsync gehen
+// (rsync -r nähme den unsicheren Eintrag mit). Nur aus assemble.
+//
+// @param rel - Verzeichnis relativ zu srcDir ("." = oberste Ebene)
+// @date   2026-12-07 13:20
+func (r *copyRun) markUnclean(rel string) {
+	if r.uncleanDirs == nil {
+		r.uncleanDirs = map[string]bool{}
+	}
+	r.uncleanDirs[rel] = true
+}
+
 // countScanned zählt einen gefundenen Eintrag für die Anzeige beim
 // Erfassen (Dateien inkl. Symlinks bzw. Verzeichnisse). Die genauen
 // Summen setzt assemble am Ende.
@@ -375,6 +391,7 @@ func (r *copyRun) assemble(tops []*scanEntry) []copyNode {
 		}
 		if e.statErr != nil {
 			r.fail(copyNode{top: top}, srcPath, e.statErr)
+			r.markUnclean(path.Dir(e.rel))
 			return
 		}
 		node := copyNode{rel: e.rel, top: top, info: e.info}
@@ -396,12 +413,14 @@ func (r *copyRun) assemble(tops []*scanEntry) []copyNode {
 		if e.listErr != nil {
 			// Verzeichnis selbst wird angelegt, sein Inhalt fehlt
 			r.fail(node, srcPath, e.listErr)
+			r.markUnclean(e.rel)
 			return
 		}
 		for _, child := range e.children {
 			if child.unsafe {
 				// Nicht path.Join: das würde ".." auflösen
 				r.fail(node, srcPath+"/"+child.name, errUnsafeName)
+				r.markUnclean(e.rel)
 				continue
 			}
 			walk(child, top)

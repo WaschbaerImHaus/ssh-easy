@@ -53,8 +53,18 @@
 //     Befehl läuft in einer eigenen Goroutine (execFixed). Beim Abbruch geht
 //     im Hintergrund Signal KILL an den Befehl (OpenSSH stellt es per killpg
 //     an die ganze Prozessgruppe zu, also auch an rm/mkdir unter xargs) und
-//     der Kanal wird geschlossen. Hängt schon das Öffnen des Kanals, wird
-//     nicht gewartet; die Goroutine endet spätestens mit der Verbindung.
+//     der Kanal wird geschlossen. Fix 2026-12-08 (Review Build 94): sshd
+//     beantwortet "exec" schon nach fork(), das Kind ruft setsid() erst
+//     danach; ein Esc direkt nach dem Start verlor sein einziges KILL, das
+//     Schließen beendet einen Befehl ohne PTY nicht, und rm -rf löschte
+//     alles, während die Oberfläche "abgebrochen" zeigte. Seitdem sendet
+//     repeatSignal KILL erneut (Pausen ab bulkKillResendFirst, verdoppelt),
+//     bis der Befehl endet oder bulkKillRetryWait(bulkKillProbeWait)
+//     vorbei ist; erst dann wird geschlossen. Mit OpenSSH ist das genau:
+//     Das Signal geht mit want-reply hinaus, sshd antwortet FAILURE, wenn
+//     killpg scheitert (noch kein setsid, schon beendet). Hängt schon das
+//     Öffnen des Kanals, wird nicht gewartet; die Goroutine endet
+//     spätestens mit der Verbindung.
 //     Ob der BEFEHL auf dem Server endet, hängt am Server: Bei ForceCommand
 //     bzw. "command=" in authorized_keys lehnt sshd Signale ab ("refusing
 //     to send signal ... to forced-command session"), OpenSSH vor 7.9 kennt
@@ -63,7 +73,10 @@
 //     Prüfung rm erst frei, wenn ein harmloser Befehl (bulkKillProbeCommand)
 //     auf genau diesem Weg nachweislich mit Signal KILL endet
 //     (probeBulkKill). mkdir braucht das nicht: ein weiterlaufendes mkdir
-//     legt nur leere Verzeichnisse mit 0700 an.
+//     legt nur leere Verzeichnisse mit 0700 an. Ein vorübergehender
+//     Fehlschlag (kein Kanal, Start gescheitert, kein Ende in der Frist)
+//     bekommt seit 2026-12-08 EINEN zweiten Versuch mit doppelter Frist,
+//     beide innerhalb derselben Gesamtfrist; geloggt wird nur das Ende.
 //     Restrisiko: Ein Wrapper (ForceCommand-Skript o. ä.), der Signale
 //     schluckt, den Prüfbefehl aber selbst mit KILL beendet, besteht die
 //     Prüfung; rm liefe dann nach Esc weiter.
@@ -79,7 +92,7 @@
 // Befehlszeile) - heute wirkt chmod auf die exklusive Temp-Datei.
 //
 // @author Kurt Ingwer
-// @date   2026-11-30 13:55
+// @date   2026-12-08 23:48
 package main
 
 import (
@@ -160,12 +173,31 @@ var (
 	// "exec" nie beantwortet: danach SFTP für die Verbindung)
 	bulkProbeTimeout = 5 * time.Second
 	// bulkKillProbeWait - so lange darf der Prüfbefehl nach dem Signal KILL
-	// höchstens noch laufen (innerhalb von bulkProbeTimeout)
+	// höchstens noch laufen (innerhalb von bulkProbeTimeout). Der zweite
+	// Versuch (bulkKillProbeAttempts) DARF doppelt so lange warten
+	// (bulkKillRetryWait), bekommt aber nur den Rest der gemeinsamen Frist
+	// des Aufrufers: Nach einer Zeitüberschreitung im ersten Versuch bleiben
+	// von bulkProbeTimeout (5 s) abzüglich Versionsprüfung und erstem Versuch
+	// (2 s) höchstens knapp 3 s statt 4 s; die Frist beendet ihn dann mit
+	// "Zeitlimit der KILL-Prüfung" (Grund des ersten Versuchs steht mit im
+	// Log). Volle 4 s hat er nur bei längerer Frist (Vorprüfung des
+	// Direktwegs). Zugleich Grundlage der Frist, in der nach Esc KILL
+	// wiederholt wird (execFixed, runDirectSession)
 	bulkKillProbeWait = 2 * time.Second
+	// bulkKillResendFirst - erste Pause, nach der die KILL-Prüfung das
+	// Signal erneut sendet, wenn der Prüfbefehl noch läuft; danach jeweils
+	// doppelt so lang (siehe probeBulkKillOnce). Gleiche Pausen beim
+	// Wiederholen von TERM/KILL nach Esc (repeatSignal)
+	bulkKillResendFirst = 100 * time.Millisecond
 	// bulkMaxInputBytes - höchstens so viele Bytes Pfade je Befehl (sonst
 	// SFTP-Weg für diesen Teil)
 	bulkMaxInputBytes = 32 << 20
 )
+
+// bulkKillProbeAttempts - so viele Versuche hat die KILL-Prüfung höchstens
+// (Fix 2026-12-08: unter Last endete der Prüfbefehl gelegentlich erst nach
+// bulkKillProbeWait, der Direktweg fiel dann unnötig über lokal zurück)
+const bulkKillProbeAttempts = 2
 
 // Puffergrößen für die Ausgaben des Servers (nicht vertrauenswürdig)
 const (
@@ -533,41 +565,156 @@ func (s *sftpFS) probeBulkVersions(ctx context.Context) {
 // Senden, kein Ende in der Frist, normales Ende (Signal abgelehnt, z. B.
 // ForceCommand) oder ein anderes Ende heißen: rm bleibt gesperrt.
 //
-// sshd stellt das Signal erst zu, wenn der Befehl läuft: Die Antwort auf
-// "exec" (in session.Start abgewartet) kommt nach dem Start des Prozesses,
-// und Anfragen eines Kanals bearbeitet sshd der Reihe nach.
+// Fix 2026-12-08: Unter Last (E2E, Load 10: 4 von ~60 Vorprüfungen)
+// und direkt nach dem Start von sshd scheiterte die Prüfung gelegentlich.
+// Ursache (sshd-Log „session_signal_req: killpg(PID, 9): No such
+// process“): sshd beantwortet "exec" schon nach fork(), das Kind ruft
+// setsid() erst danach auf. Kommt das Signal vorher an, findet killpg die
+// Prozessgruppe noch nicht, das Signal ist verloren, und der Prüfbefehl
+// schläft weiter. Abhilfe in zwei Stufen:
+//   - Innerhalb eines Versuchs wird KILL erneut gesendet, solange der
+//     Befehl läuft (probeBulkKillOnce, Pausen ab bulkKillResendFirst,
+//     jeweils verdoppelt).
+//   - Vorübergehende Fehlschläge (kein Kanal, Start gescheitert, kein
+//     Ende in der Frist) bekommen EINEN zweiten Versuch, der bis zu
+//     doppelt so lange warten darf (bulkKillRetryWait).
 //
-// @param ctx - Frist der ganzen Prüfung
+// Eine echte Antwort des Servers (normales Ende, anderes Signal,
+// Exit-Code, erstes Signal nicht sendbar) ist eindeutig und wird nicht
+// wiederholt. Beide Versuche teilen sich die Frist ctx, die Gesamtdauer
+// bleibt also begrenzt (bulkProbeTimeout bzw. die Vorprüfung des
+// Direktwegs). Folge (Review 2026-12-08): Nach einer Zeitüberschreitung
+// im ersten Versuch bekommt der zweite nur den REST der Frist, unter
+// bulkProbeTimeout also weniger als seine doppelte Wartezeit, und endet
+// dann mit "Zeitlimit der KILL-Prüfung".
+//
+// Ins Log kommt weiterhin genau EINE Zeile mit dem Endergebnis (Aufrufer).
+// Lief ein zweiter Versuch, nennt sie das (bulkKillAttemptNote): beim
+// Scheitern mit dem Grund des ersten Versuchs, wenn er sich vom letzten
+// unterscheidet (sonst fehlte z. B. "ohne Wirkung" hinter einem
+// "Zeitlimit"), beim Bestehen nur "im zweiten Versuch".
+//
+// Sicherheit: Bestanden ist weiterhin NUR ein Ende mit Exit-Signal KILL;
+// ein zweiter Versuch kann nichts freigeben, was der Server nicht zeigt.
+//
+// @param ctx - Frist der ganzen Prüfung (beide Versuche)
 // @return bool - true = KILL wirkt
 // @return string - Zeile fürs Log (fester Text, Serverteile bereinigt)
 // @author Kurt Ingwer
-// @date   2026-11-17 10:06
+// @date   2026-12-08 23:48
 func (s *sftpFS) probeBulkKill(ctx context.Context) (bool, string) {
 	const off = "Löschen per rm aus (SFTP-Weg): "
 	if ctx.Err() != nil {
 		return false, off + "Zeitlimit der Prüfung vor der KILL-Prüfung erreicht"
 	}
+	// Wartezeit hier lesen (nicht in den Hilfs-Goroutinen): Tests ändern die
+	// Variable, und -race verlangt ein geordnetes Lesen
+	wait, resend := bulkKillProbeWait, bulkKillResendFirst
+	var ok bool
+	var why, firstWhy string
+	tries := 0
+	for attempt := 1; attempt <= bulkKillProbeAttempts; attempt++ {
+		var retry bool
+		ok, why, retry = s.probeBulkKillOnce(ctx, wait, resend)
+		tries = attempt
+		if attempt == 1 {
+			firstWhy = why
+		}
+		if ok || !retry || ctx.Err() != nil {
+			break
+		}
+		wait = bulkKillRetryWait(wait)
+	}
+	why = bulkKillAttemptNote(ok, why, firstWhy, tries)
+	if !ok {
+		why = off + why
+	}
+	return ok, why
+}
+
+// bulkKillAttemptNote ergänzt die Logzeile der KILL-Prüfung um den
+// zweiten Versuch (Review 2026-12-08, Fund 4): Bestanden im zweiten
+// Versuch → "(im zweiten Versuch)" ohne den Grund des ersten (die Zeile
+// soll beim Bestehen keine Warnung enthalten); gescheitert → der Grund des
+// ersten Versuchs dahinter, wenn er sich vom letzten unterscheidet. Nur
+// ein Versuch → unverändert. Beide Gründe sind feste Texte bzw. schon mit
+// bulkLogText bereinigt.
+//
+// @param ok - Ergebnis des letzten Versuchs
+// @param last - Grund des letzten Versuchs
+// @param first - Grund des ersten Versuchs
+// @param tries - Zahl der gelaufenen Versuche
+// @return string - Grund fürs Log (ohne Vorsatz „Löschen per rm aus“)
+// @author Kurt Ingwer
+// @date   2026-12-08 23:48
+func bulkKillAttemptNote(ok bool, last, first string, tries int) string {
+	switch {
+	case tries < 2:
+		return last
+	case ok:
+		return last + " (im zweiten Versuch)"
+	case first != "" && first != last:
+		return last + "; erster Versuch: " + first
+	}
+	return last + " (auch im zweiten Versuch)"
+}
+
+// bulkKillRetryWait liefert die Wartezeit des zweiten Versuchs der
+// KILL-Prüfung: doppelt so lang wie die des ersten (begrenzt durch die
+// Frist des Aufrufers).
+//
+// @param wait - Wartezeit des vorigen Versuchs
+// @return time.Duration - Wartezeit des nächsten Versuchs
+// @author Kurt Ingwer
+// @date   2026-12-08 22:20
+func bulkKillRetryWait(wait time.Duration) time.Duration {
+	return 2 * wait
+}
+
+// probeBulkKillOnce ist EIN Versuch der KILL-Prüfung (siehe probeBulkKill):
+// Prüfbefehl starten, KILL senden, höchstens wait auf das Ende warten.
+// Läuft der Befehl nach resend noch, geht KILL erneut hinaus (Pause dann
+// jeweils verdoppelt: 0,1 / 0,3 / 0,7 / 1,5 s bei den Standardwerten) -
+// ein vor setsid() angekommenes Signal ist bei sshd verloren (siehe
+// probeBulkKill). Ein Server, der Signale ablehnt, bekommt so nur wenige
+// Anfragen. Scheitert ein erneutes Senden (Kanal schon zu), entscheidet
+// das Ende der Sitzung. Die Sitzung läuft in einer eigenen Goroutine;
+// endet die Frist ctx vorher, kehrt der Versuch sofort zurück und
+// schließt die Sitzung im Hintergrund (Schließen kann auf einer toten
+// Leitung hängen).
+//
+// @param ctx - Frist der ganzen Prüfung
+// @param wait - so lange darf der Prüfbefehl nach KILL noch laufen
+// @param resend - erste Pause bis zum erneuten Senden von KILL
+// @return bool - true = mit Exit-Signal KILL beendet
+// @return string - Grund fürs Log (ohne Vorsatz „Löschen per rm aus“)
+// @return bool - true = vorübergehender Fehlschlag, neuer Versuch sinnvoll
+// @author Kurt Ingwer
+// @date   2026-12-08 22:20
+func (s *sftpFS) probeBulkKillOnce(ctx context.Context, wait, resend time.Duration) (bool, string, bool) {
 	type outcome struct {
-		ok  bool
-		why string
+		ok    bool
+		why   string
+		retry bool
 	}
 	var (
 		mu      sync.Mutex
 		current *ssh.Session
 		aborted bool
 	)
+	const deadline = "Zeitlimit der KILL-Prüfung"
 	res := make(chan outcome, 1)
 	go func() {
 		session, err := s.sshClient.NewSession()
 		if err != nil {
-			res <- outcome{false, off + "KILL-Prüfung: kein Exec-Kanal: " + bulkLogText(err.Error())}
+			res <- outcome{false, "KILL-Prüfung: kein Exec-Kanal: " + bulkLogText(err.Error()), true}
 			return
 		}
 		mu.Lock()
 		if aborted {
 			mu.Unlock()
 			session.Close()
-			res <- outcome{false, off + "Zeitlimit der KILL-Prüfung"}
+			res <- outcome{false, deadline, false}
 			return
 		}
 		current = session
@@ -576,33 +723,48 @@ func (s *sftpFS) probeBulkKill(ctx context.Context) (bool, string) {
 		// stdin leer (sofort EOF), Ausgaben verworfen
 		session.Stdin = bytes.NewReader(nil)
 		if err := session.Start(bulkKillProbeCommand); err != nil {
-			res <- outcome{false, off + "KILL-Prüfung: Start gescheitert: " + bulkLogText(err.Error())}
+			res <- outcome{false, "KILL-Prüfung: Start gescheitert: " + bulkLogText(err.Error()), true}
 			return
 		}
 		if err := session.Signal(ssh.SIGKILL); err != nil {
-			res <- outcome{false, off + "KILL-Prüfung: Signal nicht gesendet: " + bulkLogText(err.Error())}
+			// Eindeutige Antwort (Befehl schon beendet bzw. Signal
+			// abgelehnt): kein zweiter Versuch
+			res <- outcome{false, "KILL-Prüfung: Signal nicht gesendet: " + bulkLogText(err.Error()), false}
 			return
 		}
 		ended := make(chan error, 1)
 		go func() { ended <- session.Wait() }()
-		timer := time.NewTimer(bulkKillProbeWait)
+		timer := time.NewTimer(wait)
 		defer timer.Stop()
-		select {
-		case err := <-ended:
-			ok, why := bulkKillVerdict(err)
-			if !ok {
-				why = off + why
+		again := time.NewTimer(resend)
+		defer again.Stop()
+		for {
+			select {
+			case err := <-ended:
+				ok, why := bulkKillVerdict(err)
+				res <- outcome{ok, why, false}
+				return
+			case <-again.C:
+				// Befehl läuft noch: KILL erneut senden (erstes Signal
+				// womöglich vor setsid() verloren). Ein Fehler heißt
+				// „Kanal zu“ - dann kommt das Ende über ended
+				_ = session.Signal(ssh.SIGKILL)
+				resend *= 2
+				again.Reset(resend)
+			case <-timer.C:
+				// Kein Ende in der Wartezeit: Signal ohne Wirkung ODER nur ein
+				// langsamer Server - der zweite Versuch unterscheidet das
+				res <- outcome{false, "Signal KILL ohne Wirkung (Prüfbefehl läuft weiter; ForceCommand oder OpenSSH vor 7.9?)", true}
+				return
+			case <-ctx.Done():
+				res <- outcome{false, deadline, false}
+				return
 			}
-			res <- outcome{ok, why}
-		case <-timer.C:
-			res <- outcome{false, off + "Signal KILL ohne Wirkung (Prüfbefehl läuft weiter; ForceCommand oder OpenSSH vor 7.9?)"}
-		case <-ctx.Done():
-			res <- outcome{false, off + "Zeitlimit der KILL-Prüfung"}
 		}
 	}()
 	select {
 	case o := <-res:
-		return o.ok, o.why
+		return o.ok, o.why, o.retry
 	case <-ctx.Done():
 	}
 	mu.Lock()
@@ -613,7 +775,7 @@ func (s *sftpFS) probeBulkKill(ctx context.Context) (bool, string) {
 		// Schließen kann auf einer toten Leitung hängen: im Hintergrund
 		go func() { _ = session.Close() }()
 	}
-	return false, off + "Zeitlimit der KILL-Prüfung"
+	return false, deadline, false
 }
 
 // bulkKillVerdict bewertet das Ende des Prüfbefehls nach Signal KILL.
@@ -866,12 +1028,25 @@ func isBulkProbeName(name string) bool {
 // Öffnen des Kanals hängt), und im Hintergrund gehen Signal KILL und das
 // Schließen des Kanals an den Server.
 //
+// Fix 2026-12-08 (Review Build 94, Fund 2): KILL ging früher genau einmal
+// hinaus, direkt danach folgte das Schließen. Kam Esc kurz nach dem Start
+// des rm-Bündels, traf das Signal den Befehl noch vor seinem setsid() und
+// war verloren (siehe probeBulkKill); das Schließen beendet einen Befehl
+// ohne PTY nicht, rm -rf löschte also alles Bestätigte, während die
+// Oberfläche "abgebrochen" meldete. Jetzt wiederholt repeatSignal KILL
+// (Pausen ab bulkKillResendFirst, verdoppelt), bis der Befehl endet oder
+// bulkKillRetryWait(bulkKillProbeWait) vorbei ist, und schließt erst dann.
+// Das deckt auch einen Abbruch zwischen der Prüfung von aborted und dem
+// Start ab (das erste KILL kommt dann vor "exec" an). Die Oberfläche liest
+// das Fenster nach Esc ohnehin neu ein und zeigt, was wirklich noch da ist.
+//
 // @param ctx - Abbruch bzw. Zeitlimit
 // @param command - fester Befehlstext (nie Nutzerdaten)
 // @param input - stdin (nil = leer)
 // @param stdout - nimmt die Ausgabe auf (nil = verwerfen)
 // @return error - Kanal-, Exit- oder stderr-Fehler, context.Cause(ctx)
-// @date   2026-11-16 22:48
+// @author Kurt Ingwer
+// @date   2026-12-08 23:48
 func (s *sftpFS) execFixed(ctx context.Context, command string, input []byte, stdout *cappedBuffer) error {
 	if s.sshClient == nil {
 		return errBulkUnsupported
@@ -879,21 +1054,34 @@ func (s *sftpFS) execFixed(ctx context.Context, command string, input []byte, st
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
+	// Werte hier lesen, nicht in den Hintergrund-Goroutinen: Tests ändern
+	// die Variablen, und -race verlangt ein geordnetes Lesen
+	kill := signalRepeat{first: bulkKillResendFirst, limit: bulkKillRetryWait(bulkKillProbeWait), afterDelivery: true}
 	var (
 		mu      sync.Mutex
 		current *ssh.Session
 		aborted bool
 	)
 	done := make(chan error, 1)
+	// ended wird geschlossen, sobald die Sitzung vorbei ist (auch ohne Start)
+	ended := make(chan struct{})
 	go func() {
+		defer close(ended)
 		session, err := s.sshClient.NewSession()
 		if err != nil {
 			done <- err
 			return
 		}
+		stderr := &cappedBuffer{limit: bulkMaxStderr}
+		session.Stderr = stderr
+		if stdout != nil {
+			session.Stdout = stdout
+		}
+		session.Stdin = bytes.NewReader(input)
+		// Unmittelbar vor dem Start: Kam der Abbruch schon (während der
+		// Kanal geöffnet wurde), gar nicht erst starten
 		mu.Lock()
 		if aborted {
-			// Abbruch kam, während der Kanal geöffnet wurde
 			mu.Unlock()
 			session.Close()
 			done <- context.Canceled
@@ -902,12 +1090,6 @@ func (s *sftpFS) execFixed(ctx context.Context, command string, input []byte, st
 		current = session
 		mu.Unlock()
 		defer session.Close()
-		stderr := &cappedBuffer{limit: bulkMaxStderr}
-		session.Stderr = stderr
-		if stdout != nil {
-			session.Stdout = stdout
-		}
-		session.Stdin = bytes.NewReader(input)
 		if err := session.Run(command); err != nil {
 			if stderr.Len() > 0 {
 				done <- fmt.Errorf("%w; stderr: %s", err, stderr.String())
@@ -932,14 +1114,127 @@ func (s *sftpFS) execFixed(ctx context.Context, command string, input []byte, st
 	session := current
 	mu.Unlock()
 	if session != nil {
-		// Signal und Schließen können auf einer toten Leitung hängen: im
-		// Hintergrund, Esc wartet nie darauf
+		// Signale und Schließen können auf einer toten Leitung hängen: im
+		// Hintergrund, Esc wartet nie darauf. KILL wiederholen, bis der
+		// Befehl endet oder die Frist vorbei ist, dann schließen
 		go func() {
-			_ = session.Signal(ssh.SIGKILL)
+			repeatSignal(session, ssh.SIGKILL, ended, kill)
 			_ = session.Close()
 		}()
 	}
 	return context.Cause(ctx)
+}
+
+// signalRequester ist der Teil einer SSH-Sitzung (*ssh.Session), den
+// repeatSignal braucht (eigenes Interface, damit Tests einen Fake
+// einsetzen können).
+//
+// @author Kurt Ingwer
+// @date   2026-12-08 23:48
+type signalRequester interface {
+	SendRequest(name string, wantReply bool, payload []byte) (bool, error)
+}
+
+// signalRepeat beschreibt, wie repeatSignal ein Signal wiederholt.
+//
+// @author Kurt Ingwer
+// @date   2026-12-08 23:48
+type signalRepeat struct {
+	// first - erste Pause bis zum erneuten Senden (danach verdoppelt)
+	first time.Duration
+	// limit - so lange höchstens senden und auf das Ende warten
+	limit time.Duration
+	// afterDelivery - auch nach bestätigter Zustellung weiter senden (für
+	// KILL: harmlos und robust gegen Server, die "zugestellt" melden, ohne
+	// zuzustellen). false für TERM: rsync soll seine Temp-Dateien in Ruhe
+	// aufräumen, ein zweites TERM könnte das stören
+	afterDelivery bool
+}
+
+// repeatSignal sendet ein Signal an eine laufende Sitzung und wiederholt
+// es mit Pausen (rep.first, jeweils verdoppelt), bis ended geschlossen ist
+// oder rep.limit abläuft (gemeinsame Stelle für den Abbruch in execFixed
+// und runDirectSession; Review Build 94).
+//
+// Hintergrund: sshd beantwortet "exec" schon nach fork(), das Kind ruft
+// setsid() erst danach. Ein Signal davor findet per killpg keine
+// Prozessgruppe und ist verloren. Deshalb geht jedes Signal mit want-reply
+// hinaus: OpenSSH antwortet SUCCESS nur, wenn killpg geklappt hat, sonst
+// FAILURE (noch kein setsid, noch kein Start, schon beendet, Signal
+// abgelehnt). Ablauf:
+//   - Antwort SUCCESS: zugestellt; ohne afterDelivery wird nicht mehr
+//     gesendet, nur noch auf das Ende gewartet.
+//   - Antwort FAILURE oder Fehler: bei der nächsten Pause erneut fragen.
+//   - Antwort steht noch aus (Server antwortet langsam oder nie): bei der
+//     nächsten Pause das Signal OHNE want-reply senden. Eine zweite Anfrage
+//     mit want-reply wartete in x/crypto/ssh hinter der offenen und ginge
+//     gar nicht hinaus.
+//
+// Jede Anfrage mit want-reply läuft in einer eigenen kleinen Goroutine; sie
+// endet mit der Antwort oder spätestens, wenn der Kanal zu ist. Der Aufrufer
+// schließt den Kanal nach der Rückkehr. Server-Antworten entscheiden nur
+// über das erneute Senden, nie über Freigaben.
+//
+// @param target - Sitzung (*ssh.Session)
+// @param sig - Signal (z. B. ssh.SIGKILL)
+// @param ended - wird geschlossen, wenn die Sitzung vorbei ist
+// @param rep - Pausen, Frist, Verhalten nach Zustellung
+// @return bool - true = Sitzung innerhalb der Frist beendet
+// @author Kurt Ingwer
+// @date   2026-12-08 23:48
+func repeatSignal(target signalRequester, sig ssh.Signal, ended <-chan struct{}, rep signalRepeat) bool {
+	select {
+	case <-ended:
+		return true
+	default:
+	}
+	// Gleicher Aufbau wie in x/crypto/ssh (Session.Signal)
+	payload := ssh.Marshal(struct{ Signal string }{string(sig)})
+	limit := time.NewTimer(rep.limit)
+	defer limit.Stop()
+	pause := rep.first
+	again := time.NewTimer(pause)
+	defer again.Stop()
+	// reply - Antwort der offenen Anfrage mit want-reply (nil = keine offen;
+	// Empfang aus nil blockiert, der Fall ruht dann)
+	var reply chan bool
+	ask := func() {
+		ch := make(chan bool, 1)
+		reply = ch
+		go func() {
+			ok, err := target.SendRequest("signal", true, payload)
+			ch <- ok && err == nil
+		}()
+	}
+	ask()
+	delivered := false
+	for {
+		select {
+		case <-ended:
+			return true
+		case <-limit.C:
+			return false
+		case ok := <-reply:
+			reply = nil
+			if ok {
+				delivered = true
+			}
+		case <-again.C:
+			if delivered && !rep.afterDelivery {
+				// Zugestellt: nur noch auf das Ende oder die Frist warten
+				continue
+			}
+			if reply == nil {
+				ask()
+			} else {
+				// Antwort steht aus: ohne want-reply senden (ein Fehler heißt
+				// "Kanal zu", dann kommt das Ende über ended)
+				_, _ = target.SendRequest("signal", false, payload)
+			}
+			pause *= 2
+			again.Reset(pause)
+		}
+	}
 }
 
 // validBulkPath prüft einen Pfad für einen Massenbefehl: absolut (beginnt
