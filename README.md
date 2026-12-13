@@ -13,7 +13,7 @@ A simple SSH connection manager with Terminal UI (TUI) for managing and establis
 - Automatic reconnect on connection loss (max. 5 attempts)
 - SSH keepalive (every 30 seconds)
 - Colored TUI with status display
-- Copy from remote programs: OSC 52 clipboard sequences (e.g. Claude Code, vim, tmux) are written to the local clipboard — also on the Windows console, which does not support OSC 52 itself
+- Copy from remote programs: OSC 52 clipboard sequences (e.g. Claude Code, vim, tmux) are written to the local clipboard — also on the Windows console, which does not support OSC 52 itself. On Linux this needs `xclip`, `xsel` or `wl-clipboard` (see *Terminal session: copying and pasting*)
 - Groups: a colon in the name groups connections (`Office:Server1`, `Office:NAS` → group *Office*), groups can be expanded and collapsed
 - Scrollable list: more than 15 entries are shown in a scrolling window (`↑ +N` / `↓ +N` show the hidden rows)
 - Fast failure for unreachable hosts: 5-second connect timeout, no repeated waiting per SSH key
@@ -393,6 +393,17 @@ outside the safe list (programs, scripts, Office …) are allowed only after a s
 warning, and opening such a file asks once more. An empty list means `F9` opens nothing. All
 changes are saved immediately.
 *Automatically reread* switches the automatic re-reading (see above) on or off; `[x]` means on.
+
+### Terminal session: copying and pasting
+
+In the SSH terminal (key `t` in the status view) programs on the server can copy text to your clipboard with the OSC 52 sequence (Claude Code, vim, tmux, …). ssh-easy writes it to the local clipboard.
+
+- **Windows:** works out of the box.
+- **Linux:** needs one of `xclip`, `xsel` (X11) or `wl-clipboard` (`wl-copy`, Wayland), for example `sudo apt install xclip` (on pure Wayland `sudo apt install wl-clipboard`). ssh-easy looks for the tool on **every** copy, so a tool you install while ssh-easy is running works at once, without a restart. Order: `wl-copy` on Wayland, otherwise `xclip`, then `xsel`. The text is handed over through stdin only, with a 2 second limit. If the tool hangs or there is no graphical session, copying is switched off for the rest of that terminal session so that the session never freezes. The log gets one line with the reason, never the copied content.
+- **Hint:** if the last copy attempt of a terminal session failed because the tool is missing, the status page shows after the session ends: *Copying from the server needs xclip, xsel or wl-clipboard (sudo apt install xclip)* (on pure Wayland: *… needs wl-clipboard (sudo apt install wl-clipboard)*). Without such a tool, terminals such as GNOME Terminal (Linux Mint) silently drop the sequence; kitty, WezTerm and foot handle it themselves.
+- **Without installing anything:** in full-screen programs with mouse mode (Claude Code, vim, tmux, …) the program takes the mouse. Hold **Shift** while marking the text with the mouse, then copy with `Ctrl+Shift+C` (terminal emulator copy).
+- **Claude Code tips:** `Ctrl+O`, then `[` moves the conversation into the scrollback of your terminal, where it can be marked normally; `CLAUDE_CODE_DISABLE_MOUSE=1` turns the mouse mode off; `/copy`, then `w` saves the text as a file, which you can fetch with `F5` in the file manager.
+- **Pasting** (`Shift+Insert`, form fields, `F4` editor) uses the same tool search. `Ctrl+V` in form fields still uses the library's own detection (tool search only at program start); use `Shift+Insert` there if you installed the tool later.
 
 ### Password prompt
 

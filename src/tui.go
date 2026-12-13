@@ -210,8 +210,21 @@ type sshKeyRemovedMsg struct {
 
 // terminalDoneMsg wird gesendet wenn die interaktive SSH-Terminal-Session endet.
 // err ist nil bei normalem Ende (Nutzer schreibt "exit"), sonst Fehlerbeschreibung.
+//
+// @author Kurt Ingwer
+// @date   2026-12-13 13:51
 type terminalDoneMsg struct {
 	err error
+	// clipboardHint: true, wenn in der Sitzung ein Kopieren vom Server
+	// (OSC 52) an einem fehlenden Zwischenablage-Werkzeug gescheitert ist
+	// (Linux ohne xclip, xsel und wl-clipboard). Dann zeigt die Statusseite
+	// einen Hinweis (statusNotice).
+	clipboardHint bool
+	// clipboardHintWayland: true bei reinem Wayland (WAYLAND_DISPLAY
+	// gesetzt, DISPLAY leer). Dann hilft nur wl-clipboard, und der Hinweis
+	// nennt genau dieses Paket. Zählt nur zusammen mit clipboardHint;
+	// allein löst das Feld keinen Hinweis aus.
+	clipboardHintWayland bool
 }
 
 // --- Styles ---
@@ -335,6 +348,10 @@ type AppModel struct {
 	consoleDefaults consoleDefaults
 	// Statusansicht: offene Rückfrage "Schlüssel entfernen?" (Taste r, j/y)
 	confirmKeyRemove bool
+	// Statusansicht: Hinweis nach einer Terminal-Sitzung (z. B. fehlendes
+	// Zwischenablage-Werkzeug, Build 96). Leer = kein Hinweis. Wird bei der
+	// nächsten Taste auf der Statusseite gelöscht (handleStatusKeys).
+	statusNotice string
 	// Export: Auswahlliste der Verbindungen
 	exportList connChecklist
 	// Export: Dateinamenfeld und ob es den Fokus hat
@@ -525,7 +542,7 @@ func (m AppModel) Init() tea.Cmd {
 // @param msg - Eingehende Nachricht
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folge-Kommando
-// @date   2026-12-01 20:26
+// @date   2026-12-13 13:51
 func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
@@ -592,6 +609,19 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Interaktive Terminal-Session beendet, zurück zur Statusansicht.
 		// Während der Sitzung wurde ggf. Fenster-/Schriftgröße gespeichert.
 		m.configCache.Invalidate()
+		// Hinweis der Statusseite: Ist das Kopieren vom Server (OSC 52) an
+		// einem fehlenden Zwischenablage-Werkzeug gescheitert, sagt die
+		// Statusseite, was fehlt (sonst bliebe der Fehler unbemerkt)
+		// Unter reinem Wayland nennt der Hinweis nur wl-clipboard (xclip
+		// und xsel helfen dort ohne X-Server nicht).
+		m.statusNotice = ""
+		if msg.clipboardHint {
+			if msg.clipboardHintWayland {
+				m.statusNotice = m.tr(txtClipboardToolMissingWayland)
+			} else {
+				m.statusNotice = m.tr(txtClipboardToolMissing)
+			}
+		}
 		if msg.err != nil {
 			m.errorMsg = m.lang.ErrTerminal + msg.err.Error()
 		} else {
@@ -602,6 +632,7 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case sshKeyRemovedMsg:
 		// Auth-Cache leeren, Verbindung trennen, zurück zur Liste
+		m.statusNotice = ""
 		m.sshManager.ClearAuthCache(msg.connID)
 		m.sshManager.Disconnect(msg.connID)
 		m.configCache.Invalidate()
@@ -617,6 +648,8 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sshConnectedMsg:
 		m.successMsg = m.lang.ConnectedMsg
 		m.errorMsg = ""
+		// Frisch verbunden: alter Hinweis der Statusseite gilt nicht mehr
+		m.statusNotice = ""
 		// Direkt zur Statusansicht – Nutzer kann sofort 't' für Terminal drücken
 		m.activeID = msg.id
 		m.state = ViewStatus

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	cryptossh "golang.org/x/crypto/ssh"
 )
 
@@ -19,11 +20,18 @@ import (
 // ESC und x trennen die Verbindung und kehren zur Liste zurück.
 // q kehrt ohne Trennen zurück.
 //
+// Ein Hinweis der Statusseite (statusNotice) verschwindet mit jeder Taste.
+//
 // @param msg - Tastendruck
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folgekommando
-// @date   2026-03-23 11:00
+// @author Kurt Ingwer
+// @date   2026-12-13 13:51
 func (m AppModel) handleStatusKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// Hinweis nach der Terminal-Sitzung (z. B. fehlendes Zwischenablage-
+	// Werkzeug) bleibt nur bis zur nächsten Taste stehen
+	m.statusNotice = ""
+
 	// Offene Rückfrage "Schlüssel entfernen?": nur j/y bestätigt, jede
 	// andere Taste (auch Enter) bricht ab
 	if m.confirmKeyRemove {
@@ -46,8 +54,18 @@ func (m AppModel) handleStatusKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if status != nil && status.Connected && status.SSHClient != nil {
 			// TUI pausieren, SSH-PTY-Session starten, danach TUI wiederherstellen
 			cmd := m.newTerminalCmd(status.SSHClient)
+			// Warnungen der Sitzung (z. B. Zwischenablage-Werkzeug fehlt)
+			// ins Log; Logger.write verträgt auch einen nil-Logger
+			cmd.logf = m.sshManager.logger.Warn
 			return m, tea.Exec(cmd, func(err error) tea.Msg {
-				return terminalDoneMsg{err: err}
+				// Der Rückruf läuft nach dem Ende von Run; das Merkmal für
+				// den Zwischenablage-Hinweis ist atomar gesetzt. Das
+				// Wayland-Merkmal wählt den passenden Hinweistext.
+				return terminalDoneMsg{
+					err:                  err,
+					clipboardHint:        cmd.clipboardHintNeeded(),
+					clipboardHintWayland: cmd.clipboardHintWaylandOnly(),
+				}
 			})
 		}
 		m.errorMsg = m.lang.NoActiveConn
@@ -119,9 +137,12 @@ func (m AppModel) removeKeyCmd() (tea.Model, tea.Cmd) {
 }
 
 // renderStatus rendert die Statusanzeige einer aktiven Verbindung.
+// Ein gesetzter Hinweis (statusNotice) steht als rote Warnung zwischen
+// Info-Box und Tastenhilfe bzw. Rückfrage.
 //
 // @param s - String-Builder für die Ausgabe
-// @date   2026-10-16 10:00
+// @author Kurt Ingwer
+// @date   2026-12-13 13:33
 func (m AppModel) renderStatus(s *strings.Builder) {
 	var conn *Connection
 	for i := range m.connections {
@@ -183,12 +204,61 @@ func (m AppModel) renderStatus(s *strings.Builder) {
 
 	s.WriteString(infoBoxStyle.Render(info.String()))
 
+	// Hinweis nach der Terminal-Sitzung: umgebrochen und so gekürzt, dass
+	// Tastenhilfe bzw. Rückfrage noch auf den Bildschirm passen
+	if m.statusNotice != "" {
+		used := strings.Count(s.String(), "\n") + 1
+		// Leerzeile als Abstand zur Info-Box
+		s.WriteString("\n")
+		for _, line := range m.statusNoticeLines(used) {
+			s.WriteString("\n")
+			s.WriteString(errorStyle.Render("  " + line))
+		}
+	}
+
 	if m.confirmKeyRemove {
 		// Rückfrage statt Tastenhilfe: nur j/y entfernt den Schlüssel
 		s.WriteString("\n\n" + errorStyle.Render("  "+fmt.Sprintf(m.tr(txtConfirmKeyRemove), conn.KeyPath)))
 		return
 	}
 	s.WriteString(helpStyle.Render("\n\n" + m.lang.StatusHelp))
+}
+
+// statusNoticeLines bricht den Hinweis der Statusseite auf die Fensterbreite
+// um (zellgenau, also auch für CJK- und Thai-Texte) und begrenzt die
+// Zeilenzahl, damit die Ansicht die Fensterhöhe nicht sprengt. Wird gekürzt,
+// endet die letzte Zeile mit "…". Mindestens eine Zeile bleibt immer stehen.
+//
+// @param used - Zeilen, die die Ansicht oberhalb des Hinweises schon belegt
+// @return []string - Zeilen ohne Einrückung (Aufrufer rückt um 2 Zellen ein)
+// @author Kurt Ingwer
+// @date   2026-12-13 13:33
+func (m AppModel) statusNoticeLines(used int) []string {
+	width := m.termWidth
+	if width <= 0 {
+		width = 80
+	}
+	// 2 Zellen Einrückung links, 1 Zelle Rand rechts
+	inner := max(width-3, 1)
+	lines := wrapText(m.statusNotice, inner)
+	if len(lines) == 0 {
+		return nil
+	}
+	if m.termHeight > 0 {
+		// Unter dem Hinweis folgen Tastenhilfe (Leerzeile, Abstand, Zeile)
+		// bzw. Rückfrage (Leerzeile, Zeile): 3 Zeilen freihalten, dazu die
+		// Leerzeile über dem Hinweis
+		room := max(m.termHeight-used-3-1, 1)
+		if len(lines) > room {
+			lines = lines[:room]
+			last := lines[room-1]
+			if ansi.StringWidth(last)+1 > inner {
+				last = ansi.Truncate(last, inner-1, "")
+			}
+			lines[room-1] = last + "…"
+		}
+	}
+	return lines
 }
 
 // tunnelFailed prüft ob ein Tunnel-Port nicht aufgebaut werden konnte:

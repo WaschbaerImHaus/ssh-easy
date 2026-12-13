@@ -10,7 +10,7 @@
 // und direkt auf os.Stdin/os.Stdout arbeiten statt auf Bubbleteas Streams.
 //
 // @author Kurt Ingwer
-// @date   2026-11-01 10:38
+// @date   2026-12-13 13:30
 package main
 
 import (
@@ -49,6 +49,37 @@ type sshTerminalCmd struct {
 	// Sonst gingen Änderungen verloren, wenn das Fenster per X geschlossen
 	// wird - Windows beendet den Prozess dann nach ca. 5 s.
 	saveConsoleState func()
+	// Logfunktion für Probleme der Sitzung (nil = nicht loggen), z. B.
+	// Logger.Warn. Bekommt nie Inhalte der Zwischenablage.
+	logf func(format string, args ...interface{})
+	// true = OSC-52-Kopieren scheiterte, weil unter Linux xclip, xsel und
+	// wl-clipboard fehlen. Wird am Ende von Run gesetzt und danach von der
+	// Oberfläche gelesen (clipboardHintNeeded).
+	clipboardHint atomic.Bool
+	// true = der Hinweis gilt reinem Wayland (wl-clipboard statt xclip)
+	clipboardHintWayland atomic.Bool
+}
+
+// clipboardHintNeeded meldet nach dem Ende der Sitzung, ob die Statusseite
+// den Hinweis "Kopieren vom Server braucht xclip, xsel oder wl-clipboard"
+// zeigen soll. Höchstens einmal pro Sitzung true, weil jede Sitzung einen
+// eigenen sshTerminalCmd hat.
+//
+// @return bool - true = Hinweis anzeigen
+// @date   2026-12-13 13:30
+func (t *sshTerminalCmd) clipboardHintNeeded() bool {
+	return t.clipboardHint.Load()
+}
+
+// clipboardHintWaylandOnly meldet nach dem Ende der Sitzung, ob der Hinweis
+// reinem Wayland gilt (WAYLAND_DISPLAY gesetzt, DISPLAY leer). Dann hilft
+// nur wl-clipboard, die Statusseite zeigt den Text mit
+// "sudo apt install wl-clipboard".
+//
+// @return bool - true = Wayland-Text statt xclip-Text
+// @date   2026-12-13 13:50
+func (t *sshTerminalCmd) clipboardHintWaylandOnly() bool {
+	return t.clipboardHintWayland.Load()
 }
 
 // SetStdin wird von tea.Exec aufgerufen – wir speichern ihn, nutzen aber os.Stdin direkt.
@@ -83,7 +114,7 @@ func (t *sshTerminalCmd) SetStderr(w io.Writer) { t.stderr = w }
 // VT-Modus wieder her.
 //
 // @return error - Fehler beim Starten der Session oder nil bei normalem Ende
-// @date   2026-11-01 10:38
+// @date   2026-12-13 13:30
 func (t *sshTerminalCmd) Run() error {
 	// Stdin-Puffer als ERSTES defer registrieren → wird als LETZTES ausgeführt (LIFO).
 	// Muss nach allen anderen Defers laufen: term.Restore und restoreVT können beim
@@ -156,7 +187,18 @@ func (t *sshTerminalCmd) Run() error {
 	// pasteMode merkt sich, ob die Remote-Shell Bracketed Paste aktiviert hat
 	// (ESC[?2004h) - dann wird Shift+Einfg-Text sicher eingeschlossen.
 	pasteMode := &bracketedPasteMode{}
-	flushOutput := attachOutputFilters(session, os.Stdout, os.Stderr, pasteMode)
+	// Scheitert das Kopieren in die Zwischenablage, schreibt der Tracker
+	// einmal pro Sitzung eine Logzeile (ohne Inhalt). Ob danach ein Hinweis
+	// nötig ist, steht erst am Ende der Sitzung fest - nie mitten in den
+	// Ausgabestrom schreiben (Vollbild-Programme wie Claude Code).
+	// Nach einem Zeitlimit ruft der Tracker in dieser Sitzung kein Werkzeug
+	// mehr auf (sonst kostete jede OSC-52-Sequenz 2 s Ausgabe).
+	clipFailures := newClipboardFailureTracker(t.logf)
+	defer func() {
+		t.clipboardHint.Store(clipFailures.hintNeeded())
+		t.clipboardHintWayland.Store(clipFailures.hintWaylandOnly())
+	}()
+	flushOutput := attachOutputFiltersReporting(session, os.Stdout, os.Stderr, pasteMode, clipFailures)
 
 	// Eigene stdin-Weiterleitung statt session.Stdin = os.Stdin: So können wir
 	// die Shift+Insert-VT-Sequenz abfangen und stattdessen den Clipboard-Inhalt

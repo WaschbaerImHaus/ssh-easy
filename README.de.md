@@ -11,7 +11,7 @@ Ein einfacher SSH-Verbindungsmanager mit Terminal-UI (TUI) zum Verwalten und Auf
 - Automatischer Reconnect bei Verbindungsabbruch (max. 5 Versuche)
 - SSH-Keepalive (alle 30 Sekunden)
 - Farbige TUI mit Statusanzeige
-- Kopieren aus Remote-Programmen: OSC-52-Sequenzen (z.B. Claude Code, vim, tmux) landen in der lokalen Zwischenablage – auch in der Windows-Konsole, die OSC 52 selbst nicht beherrscht
+- Kopieren aus Remote-Programmen: OSC-52-Sequenzen (z.B. Claude Code, vim, tmux) landen in der lokalen Zwischenablage – auch in der Windows-Konsole, die OSC 52 selbst nicht beherrscht. Unter Linux braucht das `xclip`, `xsel` oder `wl-clipboard` (siehe *Terminal-Sitzung: Kopieren und Einfügen*)
 - Gruppen: Ein Doppelpunkt im Namen gruppiert Verbindungen (`Büro:Server1`, `Büro:NAS` → Gruppe *Büro*), Gruppen lassen sich auf- und zuklappen
 - Scrollbare Liste: Mehr als 15 Einträge werden in einem Bildlauf-Fenster gezeigt (`↑ +N` / `↓ +N` nennen die verborgenen Zeilen)
 - Schnelle Meldung bei nicht erreichbarem Ziel: 5 Sekunden Verbindungs-Timeout, kein erneutes Warten pro SSH-Schlüssel
@@ -397,6 +397,17 @@ deutlichen Sicherheitshinweis übernommen, und beim Öffnen einer solchen Datei 
 noch einmal nach. Eine leere Liste bedeutet: `F9` öffnet nichts. Alle Änderungen werden sofort
 gespeichert.
 *Automatisch neu einlesen* schaltet das automatische Neueinlesen (siehe oben) ein oder aus; `[x]` heißt an.
+
+### Terminal-Sitzung: Kopieren und Einfügen
+
+Im SSH-Terminal (Taste `t` in der Statusansicht) können Programme auf dem Server Text per OSC-52-Sequenz in Ihre Zwischenablage kopieren (Claude Code, vim, tmux, …). ssh-easy schreibt ihn in die lokale Zwischenablage.
+
+- **Windows:** funktioniert ohne Zutun.
+- **Linux:** braucht eines von `xclip`, `xsel` (X11) oder `wl-clipboard` (`wl-copy`, Wayland), zum Beispiel `sudo apt install xclip` (unter reinem Wayland `sudo apt install wl-clipboard`). ssh-easy sucht das Werkzeug bei **jedem** Kopieren neu; ein Werkzeug, das Sie nachinstallieren, während ssh-easy läuft, wirkt sofort, ohne Neustart. Reihenfolge: `wl-copy` unter Wayland, sonst `xclip`, dann `xsel`. Der Text geht nur über stdin an das Werkzeug, mit 2 Sekunden Zeitlimit. Hängt das Werkzeug oder gibt es keine grafische Sitzung, ist das Kopieren für den Rest dieser Terminal-Sitzung abgeschaltet, damit die Sitzung nie einfriert. Das Log bekommt eine Zeile mit dem Grund, nie den kopierten Inhalt.
+- **Hinweis:** Scheiterte der letzte Kopierversuch einer Terminal-Sitzung am fehlenden Werkzeug, steht nach dem Sitzungsende auf der Statusseite: *Kopieren vom Server braucht xclip, xsel oder wl-clipboard (sudo apt install xclip)* (unter reinem Wayland: *… braucht wl-clipboard (sudo apt install wl-clipboard)*). Ohne Werkzeug verwerfen Terminals wie GNOME Terminal (Linux Mint) die Sequenz still; kitty, WezTerm und foot beherrschen sie selbst.
+- **Ohne Installation:** In Vollbild-Programmen mit Mausmodus (Claude Code, vim, tmux, …) übernimmt das Programm die Maus. Halten Sie beim Markieren mit der Maus die **Shift-Taste** gedrückt und kopieren Sie dann mit `Strg+Shift+C` (Kopieren des Terminalfensters).
+- **Tipps für Claude Code:** `Strg+O`, dann `[` legt das Gespräch in den Scrollpuffer Ihres Terminals, wo es sich normal markieren lässt; `CLAUDE_CODE_DISABLE_MOUSE=1` schaltet den Mausmodus ab; `/copy`, dann `w` speichert den Text als Datei, die Sie im Datei-Manager mit `F5` abholen.
+- **Einfügen** (`Shift+Einfg`, Formulare, F4-Editor) nutzt dieselbe Suche. `Strg+V` in Formularfeldern nutzt weiterhin die eigene Erkennung der Bibliothek (Suche nur beim Programmstart); nach einer späteren Installation dort `Shift+Einfg` verwenden.
 
 ### Passwortabfrage
 

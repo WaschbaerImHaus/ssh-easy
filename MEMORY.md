@@ -12,6 +12,7 @@
 - Bubbletea v1.3.10, Lipgloss v1.1.0, Bubbles v1.0.0
 - golang.org/x/crypto v0.58.0 (Build 44, CVE-Fix)
 - OSC 52: src/osc52.go filtert SSH-Ausgabe, schreibt Zwischenablage (conhost kann kein OSC 52)
+- Zwischenablage unter Linux (Build 96): src/clipboard_tool.go + clipboard_system_unix.go (Suche bei jedem Zugriff, 2 s, Sitzungssperre); Windows/macOS clipboard_system_other.go (atotto)
 - Bracketed Paste (Build 47): src/bracketed_paste.go - Tracker hinter dem OSC-52-Filter erkennt ESC[?2004h/l, preparePaste() schliesst Shift+Einfg-Text ein; forwardStdinWithPaste/attachOutputFilters haben dafuer einen pasteMode-Parameter
 
 ## Dateistruktur (Build 3)
@@ -225,7 +226,7 @@
 ## Letzte Aenderung
 - 2026-03-07: Build 3 - SSHManager, Reconnect, Agent, Keepalive, Logging, TUI-Split
 
-## Build 95 (2026-12-09) - Direktweg erst ab 10.000 Dateien oder 1 GiB (Stand: Code und Doku fertig, nicht committet; v0.94 ist veröffentlicht)
+## Build 95 (2026-12-09) - Direktweg erst ab 10.000 Dateien oder 1 GiB (veröffentlicht als v0.95, Commit a42d6c6)
 - Nutzerwunsch 2026-12-09: „das fenster für direkt oder nicht stört schon. biete es erst bei 10000 dateien oder 1 gb daten erst an.“
 - **Schwelle** (`src/filemanager_direct_offer.go`): Risikohinweis zum Direktweg Server 1 -> Server 2 (verschiedene Konten) nur ab `directPromptMinFiles` 10.000 ODER `directPromptMinBytes` 1 GiB, Grenzen einschließlich. Darunter: kein Fenster, keine Vorprüfung, kein Befehl auf Server 1, kein Agent; der Auftrag läuft still über lokal mit genau einer Logzeile „Direktweg nicht angeboten: N Dateien, X Bytes unter der Schwelle … - über lokal“. Neuer Rückfallgrund `directBelowThreshold` ohne UI-Text; die Weg-Anzeige zeigt „über lokal“.
 - **Zählung** (`directJobSize`): jeder Eintrag außer Verzeichnissen = Datei (Symlinks mit 0 Bytes); Bytes nur reguläre Dateien (`satAdd`, nie negativ).
@@ -236,3 +237,13 @@
 - **Logzeilen:** ohne Kandidat „Direktweg nicht angeboten: 0 neue Ziele (N oberste Einträge, Ziel vorhanden oder nicht prüfbar) - über lokal“; unter der Schwelle „… N Dateien, X Bytes für den Direktweg unter der Schwelle …“.
 - **Angebot merken:** Ab der Schwelle speichert der Lauf die Kandidaten (`directOffered`); `runDirect` nimmt nur die Schnittmenge aus erneuter Prüfung und Angebot (`directIntersect`), weil der Nutzer nur dem angezeigten Umfang zugestimmt hat. Bekannte Folge (Review): Bleibt der Hinweis lange offen, wird der Stand vom Ende des Erfassens kopiert (neue Dateien nicht, verschwundene als Fehler); F6 löscht nichts falsch.
 - Idee (OPTIMIZE.md): Schwelle konfigurierbar machen; zu große Dateiliste (`directMaxListBytes`) erst nach „j“ erkannt (Vorziehen würde einen sichtbaren Grund still machen). Testzahl noch nicht neu gezählt (trägt der Nutzer nach dem Build nach).
+
+## Build 96 (2026-12-13) - Kopieren vom Server unter Linux: Hinweis und neue Suche (veröffentlicht als v0.96)
+- Nutzermeldung: „ich bin unter mint. dort starte ich ssh-easy. dann starte ich in einer shell claude code. den text aus claude code kann ich nicht kopieren.“ Entscheidung: „ja, hinweis und neue suche einbauen“.
+- **Ursache:** Unter Linux schreibt ssh-easy OSC 52 über xclip, xsel bzw. wl-copy in die Zwischenablage. atotto/clipboard suchte die Werkzeuge nur beim Start; fehlten sie (Linux Mint Standard), ging die Sequenz an GNOME Terminal (VTE) durch, das OSC 52 nicht kann und sie still verwirft.
+- **Neuer Unix-Weg** (`src/clipboard_tool.go`, `src/clipboard_system_unix.go`; `_other.go` für Windows/macOS bleibt atotto): Werkzeug bei JEDEM Zugriff gesucht (`lookPathAbsolute`, nur absolute PATH-Einträge), ein nachinstalliertes xclip wirkt ohne Neustart. Reihenfolge wl-copy bei WAYLAND_DISPLAY, sonst xclip, dann xsel bei DISPLAY; unter XWayland Rückfall auf xclip. Text nur über stdin, Zeitlimit 2 s (`clipboardToolTimeout`), eigene Prozessgruppe. Nach Zeitlimit oder ohne grafische Sitzung ist Kopieren für den Rest der Sitzung gesperrt (`clipboardErrorDisablesSession`), die Sequenz wird weiter durchgereicht (kitty, WezTerm, foot). Einfügen (Shift+Einfg, Formulare, F4-Editor) nutzt dieselbe Suche.
+- **Hinweis:** `clipboardFailureTracker` (`src/osc52.go`, an beide Filter in `attachOutputFiltersReporting`) merkt, ob der LETZTE Versuch am fehlenden Werkzeug scheiterte; `statusNotice` auf der Statusseite nach dem Sitzungsende (`txtClipboardToolMissing`, unter reinem Wayland `txtClipboardToolMissingWayland`; 41 Sprachen). Ein späterer Erfolg nimmt ihn zurück. Log: eine Zeile mit dem Grund, nie der Inhalt.
+- **Umgehung ohne Installation (Nutzer bestätigt):** Shift beim Markieren (Mausmodus), dann Strg+Shift+C. Tipps: Claude Code Strg+O dann `[`; `CLAUDE_CODE_DISABLE_MOUSE=1`; `/copy` dann `w` als Datei, Abholen per F5. In README beider Sprachen (Abschnitt Terminal-Sitzung).
+- **BUGS.md:** Kopierzeit-Bug nach Behoben (Nutzer bestätigte 2026-12-13 mit v0.94/v0.95: „das kopieren übernimmt übrigens jetzt erfolgreich die orignaluhrzeit“). Neu offen: Statusseite zeigt errorMsg/successMsg nie an (`tui_status.go`); NIEDRIG Strg+V in Formularfeldern (bubbles/textinput) nutzt unter Linux atotto mit Suche nur beim Start.
+- **OPTIMIZE.md:** Worker-Goroutine (Kanal Kapazität 1), Rückfall auf nächstes Werkzeug bei Exit-Fehler, termux-clipboard, `wl-paste --type text` mit 1-MiB-Grenze, Statusseite-Layout.
+- **Testzahl (gezählt 2026-12-13): 2005 Tests in 132 Testdateien** (neu `clipboard_*_test.go`, 7 Dateien, 64 Tests).

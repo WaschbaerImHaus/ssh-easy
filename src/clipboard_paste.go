@@ -14,15 +14,13 @@
 //   wie Pfeiltasten) bleiben unverändert.
 //
 // @author Kurt Ingwer
-// @date   2026-10-14 17:10
+// @date   2026-12-13 13:30
 package main
 
 import (
 	"bytes"
 	"io"
 	"strings"
-
-	"github.com/atotto/clipboard"
 )
 
 // shiftInsertSeq ist die VT-Escape-Sequenz, die Windows mit aktivem
@@ -37,13 +35,15 @@ var shiftInsertSeq = []byte{0x1b, '[', '2', ';', '2', '~'}
 var altF4Seq = []byte{0x1b, '[', '1', ';', '3', 'S'}
 
 // readClipboard ist ein Funktionszeiger, damit Tests einen Stub einsetzen können.
-// Standardmäßig wird das System-Clipboard über atotto/clipboard gelesen.
+// Standardmäßig wird die System-Zwischenablage gelesen: Windows und macOS
+// über atotto/clipboard, Linux über wl-paste/xclip/xsel mit Suche bei
+// jedem Aufruf und Zeitlimit (clipboard_system_*.go, Build 96).
 //
 // @return string - Clipboard-Inhalt
 // @return error  - Fehler beim Lesen (z.B. kein xclip/xsel auf Linux)
-// @date   2026-04-19 00:00
+// @date   2026-12-13 13:30
 var readClipboard = func() (string, error) {
-	return clipboard.ReadAll()
+	return systemClipboardRead()
 }
 
 // forwardStdinWithPaste kopiert Bytes von r nach w und fängt dabei zwei

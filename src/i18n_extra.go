@@ -39,6 +39,10 @@ const (
 	txtErrUntrustedHost textKey = "err_untrusted_host"
 	// txtNoTunnels - Statusseite ohne (aktive) Tunnel
 	txtNoTunnels textKey = "no_tunnels"
+	// txtClipboardToolMissing - Statusseite nach der Terminal-Sitzung: OSC-52-Kopieren vom Server fand unter Linux kein Zwischenablage-Werkzeug
+	txtClipboardToolMissing textKey = "clipboard_tool_missing"
+	// txtClipboardToolMissingWayland - wie txtClipboardToolMissing, aber für reines Wayland (WAYLAND_DISPLAY gesetzt, DISPLAY leer): nur wl-clipboard hilft
+	txtClipboardToolMissingWayland textKey = "clipboard_tool_missing_wayland"
 	// txtExportTitle - Titel der Exportansicht
 	txtExportTitle textKey = "export_title"
 	// txtExportCount - Zähler der Auswahl (%d gewählt, %d gesamt)
@@ -150,6 +154,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtImportEmpty:        "Die Datei enthält keine gültigen Verbindungen",
 		txtImportDone:         "%d Verbindung(en) importiert, davon %d ersetzt",
 		txtHelpImport:         "  I: Verbindungen importieren",
+
+		txtClipboardToolMissing:        "Kopieren vom Server braucht xclip, xsel oder wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Kopieren vom Server braucht wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangEnglish: {
 		txtConfirmKeyRemove:   "Remove SSH key %s from the server and from this PC? j/y = remove, any other key = cancel",
@@ -195,6 +202,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtImportEmpty:        "The file contains no valid connections",
 		txtImportDone:         "%d connection(s) imported, %d of them replaced",
 		txtHelpImport:         "  I: import connections",
+
+		txtClipboardToolMissing:        "Copying from the server needs xclip, xsel or wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Copying from the server needs wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangFrancais: {
 		txtConfirmKeyRemove:   "Supprimer la clé SSH %s du serveur et de ce PC ? j/y = supprimer, toute autre touche = annuler",
@@ -240,6 +250,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c : Copier  r : Réinit. fenêtre/police/sélection  m : Masquer le menu",
 		txtConsoleResetAll:    "Fenêtre, police et sélection mémorisée réinitialisées",
 		txtSelectionResetOnly: "Sélection mémorisée réinitialisée – la taille de la fenêtre et de la police ne peut être réinitialisée que dans la console Windows",
+
+		txtClipboardToolMissing:        "Copier depuis le serveur nécessite xclip, xsel ou wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Copier depuis le serveur nécessite wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangAmharic: {
 		txtConfirmKeyRemove:   "የSSH ቁልፍ %s ከአገልጋዩ እና ከዚህ ፒሲ ይሰረዝ? j/y = ሰርዝ፣ ሌላ ማንኛውም ቁልፍ = ተው",
@@ -285,6 +298,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:ቅዳ  r:መስኮት/ፊደል/ምርጫ ዳግም አስጀምር  m:ምናሌ ደብቅ",
 		txtConsoleResetAll:    "መስኮት፣ ፊደል እና የተታወሰ ምርጫ እንደገና ተዘጋጅተዋል",
 		txtSelectionResetOnly: "የተታወሰ ምርጫ እንደገና ተዘጋጅቷል – የመስኮቱና የፊደሉ መጠን በ Windows ኮንሶል ውስጥ ብቻ ዳግም ሊዘጋጅ ይችላል",
+
+		txtClipboardToolMissing:        "ከአገልጋዩ መቅዳት xclip፣ xsel ወይም wl-clipboard ያስፈልገዋል (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "ከአገልጋዩ መቅዳት wl-clipboard ያስፈልገዋል (sudo apt install wl-clipboard)",
 	},
 	LangArabic: {
 		txtConfirmKeyRemove:   "هل تريد حذف مفتاح SSH %s من الخادم ومن هذا الكمبيوتر؟ j/y = حذف، أي مفتاح آخر = إلغاء",
@@ -330,6 +346,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:نسخ  r:إعادة ضبط النافذة/الخط/الاختيار  m:إخفاء القائمة",
 		txtConsoleResetAll:    "تمت إعادة ضبط النافذة والخط والاختيار المحفوظ",
 		txtSelectionResetOnly: "تمت إعادة ضبط الاختيار المحفوظ – لا يمكن إعادة ضبط حجم النافذة والخط إلا في وحدة تحكم Windows",
+
+		txtClipboardToolMissing:        "النسخ من الخادم يتطلب xclip أو xsel أو wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "النسخ من الخادم يتطلب wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangBengali: {
 		txtConfirmKeyRemove:   "SSH কী %s সার্ভার থেকে এবং এই পিসি থেকে মুছে ফেলবেন? j/y = মুছুন, অন্য যেকোনো কী = বাতিল",
@@ -375,6 +394,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:কপি  r:উইন্ডো/ফন্ট/নির্বাচন রিসেট  m:মেনু লুকান",
 		txtConsoleResetAll:    "উইন্ডো, ফন্ট ও মনে রাখা নির্বাচন রিসেট হয়েছে",
 		txtSelectionResetOnly: "মনে রাখা নির্বাচন রিসেট হয়েছে – উইন্ডো ও ফন্টের আকার শুধু Windows কনসোলে রিসেট করা যায়",
+
+		txtClipboardToolMissing:        "সার্ভার থেকে কপি করতে xclip, xsel বা wl-clipboard লাগবে (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "সার্ভার থেকে কপি করতে wl-clipboard লাগবে (sudo apt install wl-clipboard)",
 	},
 	LangBulgarian: {
 		txtConfirmKeyRemove:   "Да се премахне ли SSH ключът %s от сървъра и от този компютър? j/y = премахване, всеки друг клавиш = отказ",
@@ -420,6 +442,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Копиране  r:Нулиране на прозорец/шрифт/избор  m:Скриване на менюто",
 		txtConsoleResetAll:    "Прозорецът, шрифтът и запомненият избор са нулирани",
 		txtSelectionResetOnly: "Запомненият избор е нулиран – размерът на прозореца и шрифта може да се нулира само в конзолата на Windows",
+
+		txtClipboardToolMissing:        "Копирането от сървъра изисква xclip, xsel или wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Копирането от сървъра изисква wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangChinese: {
 		txtConfirmKeyRemove:   "要从服务器和此电脑上删除 SSH 密钥 %s 吗？j/y = 删除，其他任意键 = 取消",
@@ -465,6 +490,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c：复制  r：重置窗口/字体/选择  m：隐藏菜单",
 		txtConsoleResetAll:    "窗口、字体和已记住的选择已重置",
 		txtSelectionResetOnly: "已记住的选择已重置 – 只能在 Windows 控制台中重置窗口和字体大小",
+
+		txtClipboardToolMissing:        "从服务器复制需要 xclip、xsel 或 wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "从服务器复制需要 wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangCzech: {
 		txtConfirmKeyRemove:   "Odebrat klíč SSH %s ze serveru i z tohoto počítače? j/y = odebrat, jakákoli jiná klávesa = zrušit",
@@ -510,6 +538,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Kopírovat  r:Obnovit okno/písmo/výběr  m:Skrýt nabídku",
 		txtConsoleResetAll:    "Okno, písmo a zapamatovaný výběr byly obnoveny",
 		txtSelectionResetOnly: "Zapamatovaný výběr byl obnoven – velikost okna a písma lze obnovit pouze v konzoli Windows",
+
+		txtClipboardToolMissing:        "Kopírování ze serveru vyžaduje xclip, xsel nebo wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Kopírování ze serveru vyžaduje wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangDutch: {
 		txtConfirmKeyRemove:   "SSH-sleutel %s van de server en van deze pc verwijderen? j/y = verwijderen, andere toets = annuleren",
@@ -555,6 +586,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Kopiëren  r:Venster/lettertype/keuze resetten  m:Menu verbergen",
 		txtConsoleResetAll:    "Venster, lettertype en onthouden keuze hersteld",
 		txtSelectionResetOnly: "Onthouden keuze hersteld – venster- en lettergrootte kunnen alleen in de Windows-console worden hersteld",
+
+		txtClipboardToolMissing:        "Kopiëren vanaf de server vereist xclip, xsel of wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Kopiëren vanaf de server vereist wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangEspanol: {
 		txtConfirmKeyRemove:   "¿Eliminar la clave SSH %s del servidor y de este PC? j/y = eliminar, cualquier otra tecla = cancelar",
@@ -600,6 +634,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Copiar  r:Restablecer ventana/fuente/selección  m:Ocultar menú",
 		txtConsoleResetAll:    "Ventana, fuente y selección recordada restablecidas",
 		txtSelectionResetOnly: "Selección recordada restablecida – el tamaño de la ventana y de la fuente solo se puede restablecer en la consola de Windows",
+
+		txtClipboardToolMissing:        "Copiar desde el servidor requiere xclip, xsel o wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Copiar desde el servidor requiere wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangFilipino: {
 		txtConfirmKeyRemove:   "Alisin ang SSH key na %s mula sa server at sa PC na ito? j/y = alisin, anumang ibang key = kanselahin",
@@ -645,6 +682,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Kopyahin  r:I-reset ang window/font/pinili  m:Itago ang menu",
 		txtConsoleResetAll:    "Na-reset ang window, font, at natandaang pinili",
 		txtSelectionResetOnly: "Na-reset ang natandaang pinili – sa Windows console lang puwedeng i-reset ang laki ng window at font",
+
+		txtClipboardToolMissing:        "Kailangan ng xclip, xsel o wl-clipboard para makopya mula sa server (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Kailangan ng wl-clipboard para makopya mula sa server (sudo apt install wl-clipboard)",
 	},
 	LangGeorgian: {
 		txtConfirmKeyRemove:   "წაიშალოს SSH გასაღები %s სერვერიდან და ამ კომპიუტერიდან? j/y = წაშლა, ნებისმიერი სხვა კლავიში = გაუქმება",
@@ -690,6 +730,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:კოპირება  r:ფანჯრის/შრიფტის/არჩევანის განულება  m:მენიუს დამალვა",
 		txtConsoleResetAll:    "ფანჯარა, შრიფტი და დამახსოვრებული არჩევანი განულდა",
 		txtSelectionResetOnly: "დამახსოვრებული არჩევანი განულდა – ფანჯრისა და შრიფტის ზომის განულება მხოლოდ Windows-ის კონსოლშია შესაძლებელი",
+
+		txtClipboardToolMissing:        "სერვერიდან კოპირებას სჭირდება xclip, xsel ან wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "სერვერიდან კოპირებას სჭირდება wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangGreek: {
 		txtConfirmKeyRemove:   "Να αφαιρεθεί το κλειδί SSH %s από τον διακομιστή και από αυτόν τον υπολογιστή; j/y = αφαίρεση, οποιοδήποτε άλλο πλήκτρο = ακύρωση",
@@ -735,6 +778,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Αντιγραφή  r:Επαναφορά παραθύρου/γραμματοσειράς/επιλογής  m:Απόκρυψη μενού",
 		txtConsoleResetAll:    "Το παράθυρο, η γραμματοσειρά και η απομνημονευμένη επιλογή επαναφέρθηκαν",
 		txtSelectionResetOnly: "Η απομνημονευμένη επιλογή επαναφέρθηκε – το μέγεθος παραθύρου και γραμματοσειράς μπορεί να επαναφερθεί μόνο στην κονσόλα των Windows",
+
+		txtClipboardToolMissing:        "Η αντιγραφή από τον διακομιστή απαιτεί xclip, xsel ή wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Η αντιγραφή από τον διακομιστή απαιτεί wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangGujarati: {
 		txtConfirmKeyRemove:   "SSH કી %s સર્વર પરથી અને આ પીસી પરથી દૂર કરવી? j/y = દૂર કરો, બીજી કોઈપણ કી = રદ કરો",
@@ -780,6 +826,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:કૉપિ કરો  r:વિન્ડો/ફોન્ટ/પસંદગી રીસેટ  m:મેનૂ છુપાવો",
 		txtConsoleResetAll:    "વિન્ડો, ફોન્ટ અને યાદ રાખેલી પસંદગી રીસેટ થઈ",
 		txtSelectionResetOnly: "યાદ રાખેલી પસંદગી રીસેટ થઈ – વિન્ડો અને ફોન્ટનું કદ ફક્ત Windows કન્સોલમાં રીસેટ કરી શકાય છે",
+
+		txtClipboardToolMissing:        "સર્વરમાંથી કૉપિ કરવા માટે xclip, xsel અથવા wl-clipboard જરૂરી છે (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "સર્વરમાંથી કૉપિ કરવા માટે wl-clipboard જરૂરી છે (sudo apt install wl-clipboard)",
 	},
 	LangHausa: {
 		txtConfirmKeyRemove:   "Cire maɓallin SSH %s daga uwar garke da kuma daga wannan kwamfutar? j/y = cire, kowane maɓalli daban = soke",
@@ -825,6 +874,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Kwafi  r:Sake saita taga/font/zaɓi  m:Boye menu",
 		txtConsoleResetAll:    "An sake saita taga, font da zaɓin da aka tuna",
 		txtSelectionResetOnly: "An sake saita zaɓin da aka tuna – za a iya sake saita girman taga da font ne kawai a cikin Windows console",
+
+		txtClipboardToolMissing:        "Kwafi daga uwar garke yana buƙatar xclip, xsel ko wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Kwafi daga uwar garke yana buƙatar wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangHindi: {
 		txtConfirmKeyRemove:   "SSH कुंजी %s को सर्वर से और इस पीसी से हटाएँ? j/y = हटाएँ, कोई अन्य कुंजी = रद्द करें",
@@ -870,6 +922,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:कॉपी  r:विंडो/फ़ॉन्ट/चयन रीसेट  m:मेनू छिपाएँ",
 		txtConsoleResetAll:    "विंडो, फ़ॉन्ट और याद रखा गया चयन रीसेट हो गया",
 		txtSelectionResetOnly: "याद रखा गया चयन रीसेट हो गया – विंडो और फ़ॉन्ट का आकार केवल Windows कंसोल में रीसेट किया जा सकता है",
+
+		txtClipboardToolMissing:        "सर्वर से कॉपी करने के लिए xclip, xsel या wl-clipboard चाहिए (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "सर्वर से कॉपी करने के लिए wl-clipboard चाहिए (sudo apt install wl-clipboard)",
 	},
 	LangIgbo: {
 		txtConfirmKeyRemove:   "Wepụ igodo SSH %s n'ime sava na n'kọmputa a? j/y = wepụ, igodo ọzọ ọbụla = kagbuo",
@@ -915,6 +970,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Detuo  r:Tọgharịa windo/font/nhọrọ  m:Zoo menu",
 		txtConsoleResetAll:    "E tọgharịrị windo, font na nhọrọ echetara",
 		txtSelectionResetOnly: "E tọgharịrị nhọrọ echetara – enwere ike ịtọgharị nha windo na font naanị na Windows console",
+
+		txtClipboardToolMissing:        "Ịkọpị site na sava chọrọ xclip, xsel ma ọ bụ wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Ịkọpị site na sava chọrọ wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangIndonesian: {
 		txtConfirmKeyRemove:   "Hapus kunci SSH %s dari server dan dari PC ini? j/y = hapus, tombol lain = batal",
@@ -960,6 +1018,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Salin  r:Reset jendela/font/pilihan  m:Sembunyikan menu",
 		txtConsoleResetAll:    "Jendela, font, dan pilihan yang diingat direset",
 		txtSelectionResetOnly: "Pilihan yang diingat direset – ukuran jendela dan font hanya dapat direset di konsol Windows",
+
+		txtClipboardToolMissing:        "Menyalin dari server memerlukan xclip, xsel atau wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Menyalin dari server memerlukan wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangItaliano: {
 		txtConfirmKeyRemove:   "Rimuovere la chiave SSH %s dal server e da questo PC? j/y = rimuovi, qualsiasi altro tasto = annulla",
@@ -1005,6 +1066,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Copia  r:Ripristina finestra/carattere/selezione  m:Nascondi menu",
 		txtConsoleResetAll:    "Finestra, carattere e selezione memorizzata ripristinati",
 		txtSelectionResetOnly: "Selezione memorizzata ripristinata – le dimensioni di finestra e carattere si possono ripristinare solo nella console di Windows",
+
+		txtClipboardToolMissing:        "Copiare dal server richiede xclip, xsel o wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Copiare dal server richiede wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangJapanese: {
 		txtConfirmKeyRemove:   "SSH キー %s をサーバーとこの PC から削除しますか？ j/y = 削除、それ以外のキー = キャンセル",
@@ -1050,6 +1114,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c：コピー  r：ウィンドウ/フォント/選択をリセット  m：メニューを隠す",
 		txtConsoleResetAll:    "ウィンドウ、フォント、記憶した選択をリセットしました",
 		txtSelectionResetOnly: "記憶した選択をリセットしました – ウィンドウとフォントのサイズをリセットできるのは Windows コンソールのみです",
+
+		txtClipboardToolMissing:        "サーバーからのコピーには xclip、xsel または wl-clipboard が必要です (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "サーバーからのコピーには wl-clipboard が必要です (sudo apt install wl-clipboard)",
 	},
 	LangKannada: {
 		txtConfirmKeyRemove:   "SSH ಕೀ %s ಅನ್ನು ಸರ್ವರ್ನಿಂದ ಮತ್ತು ಈ ಪಿಸಿಯಿಂದ ತೆಗೆದುಹಾಕಬೇಕೆ? j/y = ತೆಗೆದುಹಾಕಿ, ಬೇರೆ ಯಾವುದೇ ಕೀ = ರದ್ದುಮಾಡಿ",
@@ -1095,6 +1162,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:ನಕಲಿಸಿ  r:ವಿಂಡೋ/ಫಾಂಟ್/ಆಯ್ಕೆ ರೀಸೆಟ್  m:ಮೆನು ಮರೆಮಾಡಿ",
 		txtConsoleResetAll:    "ವಿಂಡೋ, ಫಾಂಟ್ ಮತ್ತು ನೆನಪಿಟ್ಟ ಆಯ್ಕೆ ಮರುಹೊಂದಿಸಲಾಗಿದೆ",
 		txtSelectionResetOnly: "ನೆನಪಿಟ್ಟ ಆಯ್ಕೆ ಮರುಹೊಂದಿಸಲಾಗಿದೆ – ವಿಂಡೋ ಮತ್ತು ಫಾಂಟ್ ಗಾತ್ರವನ್ನು Windows ಕನ್ಸೋಲ್\u200cನಲ್ಲಿ ಮಾತ್ರ ಮರುಹೊಂದಿಸಬಹುದು",
+
+		txtClipboardToolMissing:        "ಸರ್ವರ್ ಪಠ್ಯವನ್ನು ನಕಲಿಸಲು xclip, xsel ಅಥವಾ wl-clipboard ಬೇಕು (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "ಸರ್ವರ್ ಪಠ್ಯವನ್ನು ನಕಲಿಸಲು wl-clipboard ಬೇಕು (sudo apt install wl-clipboard)",
 	},
 	LangKorean: {
 		txtConfirmKeyRemove:   "SSH 키 %s을(를) 서버와 이 PC에서 삭제할까요? j/y = 삭제, 다른 키 = 취소",
@@ -1140,6 +1210,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:복사  r:창/글꼴/선택 초기화  m:메뉴 숨기기",
 		txtConsoleResetAll:    "창, 글꼴, 기억된 선택을 초기화했습니다",
 		txtSelectionResetOnly: "기억된 선택을 초기화했습니다 – 창과 글꼴 크기는 Windows 콘솔에서만 초기화할 수 있습니다",
+
+		txtClipboardToolMissing:        "서버에서 복사하려면 xclip, xsel 또는 wl-clipboard가 필요합니다 (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "서버에서 복사하려면 wl-clipboard가 필요합니다 (sudo apt install wl-clipboard)",
 	},
 	LangMarathi: {
 		txtConfirmKeyRemove:   "SSH की %s सर्व्हरवरून आणि या पीसीवरून काढून टाकायची? j/y = काढा, इतर कोणतीही की = रद्द करा",
@@ -1185,6 +1258,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:कॉपी  r:विंडो/फॉन्ट/निवड रीसेट  m:मेनू लपवा",
 		txtConsoleResetAll:    "विंडो, फॉन्ट आणि लक्षात ठेवलेली निवड रीसेट झाली",
 		txtSelectionResetOnly: "लक्षात ठेवलेली निवड रीसेट झाली – विंडो आणि फॉन्टचा आकार फक्त Windows कन्सोलमध्ये रीसेट करता येतो",
+
+		txtClipboardToolMissing:        "सर्व्हरवरून कॉपी करण्यासाठी xclip, xsel किंवा wl-clipboard आवश्यक आहे (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "सर्व्हरवरून कॉपी करण्यासाठी wl-clipboard आवश्यक आहे (sudo apt install wl-clipboard)",
 	},
 	LangOromo: {
 		txtConfirmKeyRemove:   "Furtuun SSH %s sarvara irraa fi kompiitarri kana irraa haqamu? j/y = haqi, furtuun biraa kamiyyuu = dhiisi",
@@ -1230,6 +1306,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Waraabi  r:Foddaa/fonii/filannoo deebisi  m:Menu dhoksi",
 		txtConsoleResetAll:    "Foddaan, fonii fi filannoon yaadatame deebi'ee qindaa'e",
 		txtSelectionResetOnly: "Filannoon yaadatame deebi'ee qindaa'e – hamma foddaa fi fonii Windows console keessatti qofa deebisuun danda'ama",
+
+		txtClipboardToolMissing:        "Sarveriirraa waraabuuf xclip, xsel yookaan wl-clipboard ni barbaachisa (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Sarveriirraa waraabuuf wl-clipboard ni barbaachisa (sudo apt install wl-clipboard)",
 	},
 	LangPersian: {
 		txtConfirmKeyRemove:   "کلید SSH %s از سرور و از این رایانه حذف شود؟ j/y = حذف، هر کلید دیگر = لغو",
@@ -1275,6 +1354,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:کپی  r:بازنشانی پنجره/قلم/انتخاب  m:پنهان کردن منو",
 		txtConsoleResetAll:    "پنجره، قلم و انتخاب ذخیره شده بازنشانی شد",
 		txtSelectionResetOnly: "انتخاب ذخیره شده بازنشانی شد – اندازه پنجره و قلم فقط در کنسول Windows قابل بازنشانی است",
+
+		txtClipboardToolMissing:        "کپی از سرور به xclip، xsel یا wl-clipboard نیاز دارد (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "کپی از سرور به wl-clipboard نیاز دارد (sudo apt install wl-clipboard)",
 	},
 	LangPolish: {
 		txtConfirmKeyRemove:   "Usunąć klucz SSH %s z serwera i z tego komputera? j/y = usuń, dowolny inny klawisz = anuluj",
@@ -1320,6 +1402,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Kopiuj  r:Resetuj okno/czcionkę/wybór  m:Ukryj menu",
 		txtConsoleResetAll:    "Zresetowano okno, czcionkę i zapamiętany wybór",
 		txtSelectionResetOnly: "Zresetowano zapamiętany wybór – rozmiar okna i czcionki można zresetować tylko w konsoli systemu Windows",
+
+		txtClipboardToolMissing:        "Kopiowanie z serwera wymaga xclip, xsel lub wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Kopiowanie z serwera wymaga wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangPortugues: {
 		txtConfirmKeyRemove:   "Remover a chave SSH %s do servidor e deste PC? j/y = remover, qualquer outra tecla = cancelar",
@@ -1365,6 +1450,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Copiar  r:Redefinir janela/fonte/seleção  m:Ocultar menu",
 		txtConsoleResetAll:    "Janela, fonte e seleção memorizada redefinidas",
 		txtSelectionResetOnly: "Seleção memorizada redefinida – o tamanho da janela e da fonte só pode ser redefinido no console do Windows",
+
+		txtClipboardToolMissing:        "Copiar do servidor requer xclip, xsel ou wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Copiar do servidor requer wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangPunjabi: {
 		txtConfirmKeyRemove:   "SSH ਕੁੰਜੀ %s ਨੂੰ ਸਰਵਰ ਤੋਂ ਅਤੇ ਇਸ ਪੀਸੀ ਤੋਂ ਹਟਾਉਣਾ ਹੈ? j/y = ਹਟਾਓ, ਕੋਈ ਹੋਰ ਕੁੰਜੀ = ਰੱਦ ਕਰੋ",
@@ -1410,6 +1498,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:ਕਾਪੀ  r:ਵਿੰਡੋ/ਫੌਂਟ/ਚੋਣ ਰੀਸੈੱਟ  m:ਮੀਨੂ ਲੁਕਾਓ",
 		txtConsoleResetAll:    "ਵਿੰਡੋ, ਫੌਂਟ ਅਤੇ ਯਾਦ ਰੱਖੀ ਚੋਣ ਰੀਸੈੱਟ ਹੋ ਗਈ",
 		txtSelectionResetOnly: "ਯਾਦ ਰੱਖੀ ਚੋਣ ਰੀਸੈੱਟ ਹੋ ਗਈ – ਵਿੰਡੋ ਅਤੇ ਫੌਂਟ ਦਾ ਆਕਾਰ ਸਿਰਫ਼ Windows ਕੰਸੋਲ ਵਿੱਚ ਰੀਸੈੱਟ ਕੀਤਾ ਜਾ ਸਕਦਾ ਹੈ",
+
+		txtClipboardToolMissing:        "ਸਰਵਰ ਤੋਂ ਕਾਪੀ ਕਰਨ ਲਈ xclip, xsel ਜਾਂ wl-clipboard ਚਾਹੀਦਾ ਹੈ (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "ਸਰਵਰ ਤੋਂ ਕਾਪੀ ਕਰਨ ਲਈ wl-clipboard ਚਾਹੀਦਾ ਹੈ (sudo apt install wl-clipboard)",
 	},
 	LangRomanian: {
 		txtConfirmKeyRemove:   "Eliminați cheia SSH %s de pe server și de pe acest PC? j/y = eliminare, orice altă tastă = anulare",
@@ -1455,6 +1546,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Copiază  r:Resetare fereastră/font/selecție  m:Ascunde meniul",
 		txtConsoleResetAll:    "Fereastra, fontul și selecția reținută au fost resetate",
 		txtSelectionResetOnly: "Selecția reținută a fost resetată – dimensiunea ferestrei și a fontului poate fi resetată doar în consola Windows",
+
+		txtClipboardToolMissing:        "Copierea de pe server necesită xclip, xsel sau wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Copierea de pe server necesită wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangRussian: {
 		txtConfirmKeyRemove:   "Удалить SSH-ключ %s с сервера и с этого ПК? j/y = удалить, любая другая клавиша = отмена",
@@ -1500,6 +1594,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Копировать  r:Сброс окна/шрифта/выбора  m:Скрыть меню",
 		txtConsoleResetAll:    "Окно, шрифт и запомненный выбор сброшены",
 		txtSelectionResetOnly: "Запомненный выбор сброшен – размер окна и шрифта можно сбросить только в консоли Windows",
+
+		txtClipboardToolMissing:        "Для копирования с сервера нужен xclip, xsel или wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Для копирования с сервера нужен wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangSwahili: {
 		txtConfirmKeyRemove:   "Ondoa ufunguo wa SSH %s kwenye seva na kwenye PC hii? j/y = ondoa, kitufe kingine chochote = ghairi",
@@ -1545,6 +1642,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Nakili  r:Weka upya dirisha/fonti/chaguo  m:Ficha menyu",
 		txtConsoleResetAll:    "Dirisha, fonti na chaguo lililokumbukwa vimewekwa upya",
 		txtSelectionResetOnly: "Chaguo lililokumbukwa limewekwa upya – ukubwa wa dirisha na fonti unaweza kuwekwa upya katika kiweko cha Windows pekee",
+
+		txtClipboardToolMissing:        "Kunakili kutoka kwa seva kunahitaji xclip, xsel au wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Kunakili kutoka kwa seva kunahitaji wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangSwedish: {
 		txtConfirmKeyRemove:   "Ta bort SSH-nyckeln %s från servern och från den här datorn? j/y = ta bort, valfri annan tangent = avbryt",
@@ -1590,6 +1690,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Kopiera  r:Återställ fönster/typsnitt/val  m:Dölj menyn",
 		txtConsoleResetAll:    "Fönster, typsnitt och sparat val återställda",
 		txtSelectionResetOnly: "Sparat val återställt – fönster- och teckenstorlek kan bara återställas i Windows-konsolen",
+
+		txtClipboardToolMissing:        "Kopiering från servern kräver xclip, xsel eller wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Kopiering från servern kräver wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangTamil: {
 		txtConfirmKeyRemove:   "SSH விசை %s ஐ சேவையகத்திலிருந்தும் இந்த கணினியிலிருந்தும் நீக்கவா? j/y = நீக்கு, வேறு எந்த விசையும் = ரத்து",
@@ -1635,6 +1738,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:நகலெடு  r:சாளரம்/எழுத்துரு/தேர்வு மீட்டமை  m:மெனுவை மறை",
 		txtConsoleResetAll:    "சாளரம், எழுத்துரு மற்றும் நினைவில் வைத்த தேர்வு மீட்டமைக்கப்பட்டன",
 		txtSelectionResetOnly: "நினைவில் வைத்த தேர்வு மீட்டமைக்கப்பட்டது – சாளரம் மற்றும் எழுத்துரு அளவை Windows கன்சோலில் மட்டுமே மீட்டமைக்க முடியும்",
+
+		txtClipboardToolMissing:        "சர்வரிலிருந்து நகலெடுக்க xclip, xsel அல்லது wl-clipboard தேவை (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "சர்வரிலிருந்து நகலெடுக்க wl-clipboard தேவை (sudo apt install wl-clipboard)",
 	},
 	LangTelugu: {
 		txtConfirmKeyRemove:   "SSH కీ %s ను సర్వర్ నుండి మరియు ఈ పీసీ నుండి తొలగించాలా? j/y = తొలగించు, ఏదైనా ఇతర కీ = రద్దు",
@@ -1680,6 +1786,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:కాపీ  r:విండో/ఫాంట్/ఎంపిక రీసెట్  m:మెనూ దాచు",
 		txtConsoleResetAll:    "విండో, ఫాంట్ మరియు గుర్తుంచుకున్న ఎంపిక రీసెట్ అయ్యాయి",
 		txtSelectionResetOnly: "గుర్తుంచుకున్న ఎంపిక రీసెట్ అయ్యింది – విండో మరియు ఫాంట్ పరిమాణాన్ని Windows కన్సోల్\u200cలో మాత్రమే రీసెట్ చేయవచ్చు",
+
+		txtClipboardToolMissing:        "సర్వర్ నుండి కాపీ చేయడానికి xclip, xsel లేదా wl-clipboard అవసరం (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "సర్వర్ నుండి కాపీ చేయడానికి wl-clipboard అవసరం (sudo apt install wl-clipboard)",
 	},
 	LangThai: {
 		txtConfirmKeyRemove:   "ลบคีย์ SSH %s ออกจากเซิร์ฟเวอร์และจากพีซีเครื่องนี้หรือไม่ j/y = ลบ, ปุ่มอื่นใด = ยกเลิก",
@@ -1725,6 +1834,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:คัดลอก  r:รีเซ็ตหน้าต่าง/ฟอนต์/ตัวเลือก  m:ซ่อนเมนู",
 		txtConsoleResetAll:    "รีเซ็ตหน้าต่าง ฟอนต์ และตัวเลือกที่จำไว้แล้ว",
 		txtSelectionResetOnly: "รีเซ็ตตัวเลือกที่จำไว้แล้ว – รีเซ็ตขนาดหน้าต่างและฟอนต์ได้เฉพาะในคอนโซล Windows เท่านั้น",
+
+		txtClipboardToolMissing:        "การคัดลอกจากเซิร์ฟเวอร์ต้องใช้ xclip, xsel หรือ wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "การคัดลอกจากเซิร์ฟเวอร์ต้องใช้ wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangTurkish: {
 		txtConfirmKeyRemove:   "SSH anahtarı %s sunucudan ve bu bilgisayardan kaldırılsın mı? j/y = kaldır, başka herhangi bir tuş = iptal",
@@ -1770,6 +1882,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Kopyala  r:Pencere/yazı tipi/seçimi sıfırla  m:Menüyü gizle",
 		txtConsoleResetAll:    "Pencere, yazı tipi ve hatırlanan seçim sıfırlandı",
 		txtSelectionResetOnly: "Hatırlanan seçim sıfırlandı – pencere ve yazı tipi boyutu yalnızca Windows konsolunda sıfırlanabilir",
+
+		txtClipboardToolMissing:        "Sunucudan kopyalamak için xclip, xsel veya wl-clipboard gerekir (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Sunucudan kopyalamak için wl-clipboard gerekir (sudo apt install wl-clipboard)",
 	},
 	LangUkrainian: {
 		txtConfirmKeyRemove:   "Видалити SSH-ключ %s із сервера та з цього ПК? j/y = видалити, будь-яка інша клавіша = скасувати",
@@ -1815,6 +1930,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Копіювати  r:Скинути вікно/шрифт/вибір  m:Сховати меню",
 		txtConsoleResetAll:    "Вікно, шрифт і запам’ятований вибір скинуто",
 		txtSelectionResetOnly: "Запам’ятований вибір скинуто – розмір вікна та шрифту можна скинути лише в консолі Windows",
+
+		txtClipboardToolMissing:        "Для копіювання із сервера потрібен xclip, xsel або wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Для копіювання із сервера потрібен wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangUrdu: {
 		txtConfirmKeyRemove:   "SSH کلید %s کو سرور سے اور اس پی سی سے ہٹا دیں؟ j/y = ہٹائیں، کوئی بھی دوسری کلید = منسوخ",
@@ -1860,6 +1978,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:کاپی  r:ونڈو/فونٹ/انتخاب ری سیٹ  m:مینو چھپائیں",
 		txtConsoleResetAll:    "ونڈو، فونٹ اور یاد رکھا گیا انتخاب ری سیٹ ہو گیا",
 		txtSelectionResetOnly: "یاد رکھا گیا انتخاب ری سیٹ ہو گیا – ونڈو اور فونٹ کا سائز صرف Windows کنسول میں ری سیٹ کیا جا سکتا ہے",
+
+		txtClipboardToolMissing:        "سرور سے کاپی کرنے کے لیے xclip، xsel یا wl-clipboard درکار ہے (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "سرور سے کاپی کرنے کے لیے wl-clipboard درکار ہے (sudo apt install wl-clipboard)",
 	},
 	LangVietnamese: {
 		txtConfirmKeyRemove:   "Xóa khóa SSH %s khỏi máy chủ và khỏi PC này? j/y = xóa, phím khác bất kỳ = hủy",
@@ -1905,6 +2026,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Sao chép  r:Đặt lại cửa sổ/phông/lựa chọn  m:Ẩn menu",
 		txtConsoleResetAll:    "Đã đặt lại cửa sổ, phông chữ và lựa chọn đã nhớ",
 		txtSelectionResetOnly: "Đã đặt lại lựa chọn đã nhớ – chỉ có thể đặt lại kích thước cửa sổ và phông chữ trong bảng điều khiển Windows",
+
+		txtClipboardToolMissing:        "Sao chép từ máy chủ cần xclip, xsel hoặc wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Sao chép từ máy chủ cần wl-clipboard (sudo apt install wl-clipboard)",
 	},
 	LangYoruba: {
 		txtConfirmKeyRemove:   "Yọ kọ́kọ́rọ́ SSH %s kúrò lórí olupin àti lórí PC yìí? j/y = yọ, bọtìnì mìíràn èyíkéyìí = fagilé",
@@ -1950,6 +2074,9 @@ var extraTranslations = map[Language]map[textKey]string{
 		txtHelpMenuExtra:      "  c:Ṣẹ̀dà  r:Tún fèrèsé/fonti/yíyàn ṣètò  m:Fi àtòjọ pamọ́",
 		txtConsoleResetAll:    "A ti tún fèrèsé, fonti àti yíyàn tí a rántí ṣètò",
 		txtSelectionResetOnly: "A ti tún yíyàn tí a rántí ṣètò – a lè tún ìwọ̀n fèrèsé àti fonti ṣètò nínú console Windows nìkan",
+
+		txtClipboardToolMissing:        "Ìkọ́pa láti olupin nílò xclip, xsel tàbí wl-clipboard (sudo apt install xclip)",
+		txtClipboardToolMissingWayland: "Ìkọ́pa láti olupin nílò wl-clipboard (sudo apt install wl-clipboard)",
 	},
 }
 
