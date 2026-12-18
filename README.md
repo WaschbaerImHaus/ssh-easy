@@ -122,6 +122,12 @@ localhost:3306 -> remote:3306
 localhost:8080 -> remote:8080
 ```
 
+Tunnels behave like `ssh -L` of OpenSSH:
+- If the server closes a connection (for example a web server ends an idle keep-alive connection), ssh-easy passes the close on to the browser or client at once, in both directions. Data still on its way is delivered first.
+- Opening a tunnel connection gives up after 10 seconds without a sign of life from the server; while data is flowing the limit grows along with it (at most 60 seconds), because on slow lines opening waits behind running downloads.
+- A dead line is detected after at most about 1.5 minutes, usually within 40–70 s (no reply to the keepalive and nothing else received from the server); ssh-easy then reconnects automatically (see Auto-Reconnect). A running download does not trigger a false alarm, and neither does a big upload over a slow line (for example an SQL import in phpMyAdmin): data sent counts as a sign of life.
+- Versions before v0.97 did not pass the close on: with web servers that end idle connections (nginx after 75 seconds), single files could stay "pending" in the browser for minutes. Workaround for older versions: `keepalive_timeout 600s;` in nginx.
+
 ### Groups
 
 A colon in the connection name is a group separator. `Office:Server1` and `Office:NAS` appear as group **Office** with the entries *Server1* and *NAS*. Only the first colon splits (`Office:Rack:1` → group *Office*, entry *Rack:1*). Text is required before and after the colon. A green dot on a group means at least one member is connected. A newly created connection is selected right away (its group is expanded).

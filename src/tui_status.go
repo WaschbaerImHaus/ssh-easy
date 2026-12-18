@@ -3,8 +3,12 @@
 // Zeigt den Verbindungsstatus und Tunnel-Details an.
 // Ermöglicht über 't' das Öffnen einer interaktiven Remote-Shell.
 //
+// Seit Build 97 liest sie den Verbindungszustand nur über
+// SSHManager.IsConnected bzw. ConnectedStatus (gesperrt), nie direkt aus
+// ConnectionStatus.
+//
 // @author Kurt Ingwer
-// @date   2026-10-27 18:15
+// @date   2026-12-18 14:17
 package main
 
 import (
@@ -26,7 +30,7 @@ import (
 // @return tea.Model - Aktualisiertes Modell
 // @return tea.Cmd - Folgekommando
 // @author Kurt Ingwer
-// @date   2026-12-13 13:51
+// @date   2026-12-18 14:17
 func (m AppModel) handleStatusKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Hinweis nach der Terminal-Sitzung (z. B. fehlendes Zwischenablage-
 	// Werkzeug) bleibt nur bis zur nächsten Taste stehen
@@ -50,8 +54,12 @@ func (m AppModel) handleStatusKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "t":
 		// Interaktive Remote-Shell öffnen
-		status, _ := m.sshManager.GetStatus(m.activeID)
-		if status != nil && status.Connected && status.SSHClient != nil {
+		// Status nur bei bestehender Verbindung, Nachschlagen und Prüfen in
+		// EINER Sperre (Build 97): Keepalive/Reconnect schreiben Connected
+		// nebenläufig, und ein Reconnect dazwischen könnte sonst den alten,
+		// schon geschlossenen Client liefern
+		status := m.sshManager.ConnectedStatus(m.activeID)
+		if status != nil && status.SSHClient != nil {
 			// TUI pausieren, SSH-PTY-Session starten, danach TUI wiederherstellen
 			cmd := m.newTerminalCmd(status.SSHClient)
 			// Warnungen der Sitzung (z. B. Zwischenablage-Werkzeug fehlt)
@@ -142,7 +150,7 @@ func (m AppModel) removeKeyCmd() (tea.Model, tea.Cmd) {
 //
 // @param s - String-Builder für die Ausgabe
 // @author Kurt Ingwer
-// @date   2026-12-13 13:33
+// @date   2026-12-18 14:17
 func (m AppModel) renderStatus(s *strings.Builder) {
 	var conn *Connection
 	for i := range m.connections {
@@ -165,7 +173,11 @@ func (m AppModel) renderStatus(s *strings.Builder) {
 	info.WriteString(fmt.Sprintf("%s%s@%s:%d\n", m.lang.LabelServer, conn.User, conn.Host, conn.Port))
 	info.WriteString(fmt.Sprintf("%s%s\n", m.lang.LabelAuth, conn.AuthType))
 
-	if status != nil && status.Connected {
+	// Connected unter der Lesesperre lesen (IsConnected), nie direkt aus
+	// status: Keepalive/Reconnect schreiben es nebenläufig (Build 97).
+	// status selbst bleibt aus GetStatus: Fehlgeschlagene Tunnel werden
+	// auch während eines Reconnects rot markiert (unverändertes Verhalten).
+	if status != nil && m.sshManager.IsConnected(m.activeID) {
 		info.WriteString(fmt.Sprintf("%s%s\n", m.lang.LabelStatus, connectedStyle.Render(m.lang.StatusConn)))
 	} else {
 		info.WriteString(fmt.Sprintf("%s%s\n", m.lang.LabelStatus, disconnectedStyle.Render(m.lang.StatusDisconn)))

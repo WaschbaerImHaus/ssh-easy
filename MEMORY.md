@@ -19,7 +19,7 @@
 - src/main.go - Einstiegspunkt (Logger + SSHManager)
 - src/types.go - Datenstrukturen (Connection, TunnelConfig, AppConfig)
 - src/config.go - JSON laden/speichern (atomar) + ConfigCache
-- src/ssh.go - Tunnel-Helfer, Key-Generierung, Disconnect
+- src/ssh.go - Key-Generierung, Disconnect (Tunnel-Code seit Build 97 in src/ssh_tunnel.go)
 - src/ssh_manager.go - SSHManager mit Reconnect, Keepalive, Agent
 - src/logger.go - Datei-basiertes Logging
 - src/tui.go - TUI-Core (Model, Styles, Dispatch)
@@ -247,3 +247,15 @@
 - **BUGS.md:** Kopierzeit-Bug nach Behoben (Nutzer bestätigte 2026-12-13 mit v0.94/v0.95: „das kopieren übernimmt übrigens jetzt erfolgreich die orignaluhrzeit“). Neu offen: Statusseite zeigt errorMsg/successMsg nie an (`tui_status.go`); NIEDRIG Strg+V in Formularfeldern (bubbles/textinput) nutzt unter Linux atotto mit Suche nur beim Start.
 - **OPTIMIZE.md:** Worker-Goroutine (Kanal Kapazität 1), Rückfall auf nächstes Werkzeug bei Exit-Fehler, termux-clipboard, `wl-paste --type text` mit 1-MiB-Grenze, Statusseite-Layout.
 - **Testzahl (gezählt 2026-12-13): 2005 Tests in 132 Testdateien** (neu `clipboard_*_test.go`, 7 Dateien, 64 Tests).
+
+## Build 97 (2026-12-18) - Tunnel: Halbschluss, Zeitlimits, tote Leitungen (v0.96 veröffentlicht, Build 97 noch nicht committet)
+- Nutzermeldung 2026-12-18: Über einen ssh-easy-Tunnel zu phpMyAdmin (nginx) in einem LXC blieben einzelne Dateien (`show-hint.js`, `lint.css`) minutenlang „pending“, damit die ganze Seite.
+- **Beleg:** Ein Claude im LXC zeigte im nginx-Log, dass die Anfragen nie ankamen; mit `keepalive_timeout 600s` benutzte der Browser Verbindungen nach 85 s und 104 s Leerlauf erfolgreich wieder.
+- **Ursache:** nginx schließt untätige Keep-Alive-Verbindungen nach 75 s; ssh-easy reichte das Schließen (EOF) nicht an den Browser weiter, der schickte die nächste Anfrage in die tote Verbindung und wartete bis zu seinem eigenen Zeitlimit.
+- **Messung** (echter sshd, HTTP-Server mit 2 s IdleTimeout): vorher hing Anfrage 2 länger als 15 s und kam nie an; nachher Antwort nach 1 ms wie bei OpenSSH `ssh -L`; 8 MiB Upload nach dem Server-EOF kamen vollständig an.
+- **Fixes:** (1) neue Datei `src/ssh_tunnel.go` (Tunnel-Code aus `ssh.go`): Halbschluss in beide Richtungen (EOF → `CloseWrite`, ohne Nachfrist wie OpenSSH), bei Fehler, fehlendem `CloseWrite` oder Trennen beide Seiten schließen. (2) Zeitlimit beim Öffnen einer Tunnelverbindung (`DialContext`): 10 s ohne Lebenszeichen, wächst mit fließenden Daten auf höchstens 60 s (`tunnelDialMaxWait`). (3) Accept-Fehler: Wartezeit 5 ms, verdoppelnd bis 1 s, dann neuer Versuch (vorher Tunnel still für immer tot). (4) Keepalive mit Antwortfrist: tot, wenn keine Antwort UND seit dem Senden kein Byte vom Server; 2 verpasste Fristen à 20 s (`keepaliveMaxMissed`, wie ServerAliveCountMax 2), Intervall 30 s: ohne Datenverkehr 40–70 s nach dem Abriss, bei laufendem Upload höchstens etwa 90 s (vorher bis zum TCP-Timeout, Linux etwa 15 min); `net_dial.go` `linkActivity`, `KeepaliveTimeout` 20 s. Ausgehende Daten zählen als Lebenszeichen: mehr als 16 KiB fertig gesendet (`keepaliveSendProofBytes`) verlängern die Frist, höchstens 3-mal (`keepaliveMaxSendOnlyExtensions`) - sonst Fehlalarm bei großem Upload über langsame Leitung (SQL-Import in phpMyAdmin). (5) Reconnect verwirft sein Ergebnis nach einem Trennen (vorher verwaiste Verbindung mit belegten Ports), `Disconnect` bricht einen laufenden Reconnect ab (`reconnectCancel`, der Abbruch bindet keine Tunnel); `Connect` während eines Reconnects beendet vorher den alten Eintrag und wartet höchstens 5 s auf freie Ports (`reconnectStopWait`), `registerConnection` gibt den alten Eintrag samt Passwort frei (vorher dauerhaft rote Tunnel „address already in use“ und altes Passwort im Speicher); Verhaltensänderung: scheitert das manuelle Verbinden, ist der alte Eintrag samt Reconnect weg; `keepaliveFailedFor` reißt nur den überwachten Eintrag ab, nie einen neueren derselben ID; Datenrennen auf `Connected` und `password` behoben (nur unter `m.mu`, `Close` außerhalb der Sperre); neu `ConnectedStatus(id)` (Taste `t`, Liste), die Statusseite liest Tunnelzeilen weiter über `GetStatus`. (6) Logzeilen bei Tunnel-Fehlern gedrosselt (eine je Fehlerart und Tunnel alle 30 s, `%+q`, 200 Bytes).
+- **Umgehung für ältere Versionen:** `keepalive_timeout 600s;` in nginx; ab v0.97 nicht mehr nötig.
+- **Bewusst nicht gebaut:** Nachfrist für halboffene Tunnelverbindungen (OPTIMIZE.md).
+- Betroffene Dateien: `src/ssh_tunnel.go` (neu), `ssh.go`, `ssh_manager.go`, `net_dial.go`, `tui_list.go`, `tui_status.go`. Testzahl: wird nach dem Build vom Nutzer nachgetragen.
+
+- **Testzahl (gezählt 2026-12-18): 2083 Tests in 143 Testdateien** (Build 97, 11 neue Dateien für Tunnel, Keepalive, Reconnect und Rennen).

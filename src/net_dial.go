@@ -12,8 +12,12 @@
 //     (1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4). Der zuletzt erfolgreiche Server
 //     wird beim nächsten Mal zuerst gefragt (Rotation).
 //
+// Dazu (Build 97) linkActivity: merkt sich, wann zuletzt Daten vom Server
+// ankamen; der Keepalive unterscheidet damit "Leitung tot" von "Antwort
+// steckt hinter Daten".
+//
 // @author Kurt Ingwer
-// @date   2026-10-16 10:00
+// @date   2026-12-18 15:11
 package main
 
 import (
@@ -25,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -327,8 +332,30 @@ func dialResolved(ctx context.Context, resolver *hostResolver, dial tcpDialFunc,
 // @return error - Fehler (Netzwerkfehler als *networkError)
 // @date   2026-10-16 11:00
 func dialSSHClient(resolver *hostResolver, dial tcpDialFunc, host string, port int, timeout time.Duration, newConfig func(viaFallback bool) (*ssh.ClientConfig, error)) (*ssh.Client, error) {
-	conn, viaFallback, err := dialResolved(context.Background(), resolver, dial, host, port, timeout)
+	return dialSSHClientContext(context.Background(), resolver, dial, host, port, timeout, newConfig)
+}
+
+// dialSSHClientContext ist dialSSHClient mit Abbruch-Kontext (Build 97):
+// Endet ctx, bricht die Namensauflösung bzw. der TCP-Aufbau sofort ab, und
+// ein laufender Handshake wird durch Schließen der TCP-Verbindung beendet.
+// So kann Disconnect einen laufenden Reconnect stoppen.
+//
+// @param ctx - Abbruch-Kontext
+// @param resolver - Namensauflösung mit DNS-Fallback
+// @param dial - TCP-Dial-Funktion
+// @param host - Hostname oder IP
+// @param port - SSH-Port
+// @param timeout - Frist für den TCP-Aufbau
+// @param newConfig - Liefert die SSH-Konfiguration (siehe dialSSHClient)
+// @return *ssh.Client - Verbundener Client
+// @return error - Fehler (Netzwerkfehler als *networkError, Abbruch als ctx.Err())
+// @date   2026-12-18 15:11
+func dialSSHClientContext(ctx context.Context, resolver *hostResolver, dial tcpDialFunc, host string, port int, timeout time.Duration, newConfig func(viaFallback bool) (*ssh.ClientConfig, error)) (*ssh.Client, error) {
+	conn, viaFallback, err := dialResolved(ctx, resolver, dial, host, port, timeout)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 	config, err := newConfig(viaFallback)
@@ -337,10 +364,22 @@ func dialSSHClient(resolver *hostResolver, dial tcpDialFunc, host string, port i
 		return nil, err
 	}
 
+	// Abbruch während des Handshakes: TCP-Verbindung schließen, dann
+	// kehrt NewClientConn mit einem Fehler zurück
+	stopAbort := context.AfterFunc(ctx, func() { conn.Close() })
+
 	// Handshake-Frist: hängt der Server, bricht der Lesezugriff ab
 	_ = conn.SetDeadline(time.Now().Add(sshHandshakeTimeout))
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	clientConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	if !stopAbort() {
+		// Abbruch kam (während oder direkt nach dem Handshake): verwerfen
+		if err == nil {
+			clientConn.Close()
+		}
+		conn.Close()
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		conn.Close()
 		var untrusted *untrustedHostError
@@ -352,4 +391,149 @@ func dialSSHClient(resolver *hostResolver, dial tcpDialFunc, host string, port i
 	// Frist wieder aufheben - die Sitzung darf beliebig lange laufen
 	_ = conn.SetDeadline(time.Time{})
 	return ssh.NewClient(clientConn, chans, reqs), nil
+}
+
+// activityEpoch ist der Bezugspunkt für linkActivity. Gemessen wird mit
+// time.Since (monotone Uhr), damit Zeitumstellungen nichts verfälschen.
+var activityEpoch = time.Now()
+
+// linkActivity merkt sich, wann zuletzt Daten vom Server ankamen (irgendein
+// Byte auf der TCP-Verbindung: Kanaldaten, Antworten, Fensteranpassungen).
+// Der Keepalive nutzt das: Steckt die Keepalive-Antwort hinter einem vollen
+// Download-Fenster, kommen trotzdem Daten an - die Leitung lebt.
+//
+// Seit dem Review zu Build 97 zählt er zusätzlich die Bytes, deren Write
+// abgeschlossen ist (written). Das ist ein schwächerer Beleg: Ein Write
+// kehrt auch auf toter Leitung zurück, solange der Sendepuffer des
+// Betriebssystems Platz hat. Bei einem großen Upload über eine langsame
+// Leitung (Puffer voll) beweist ein fertiges Write aber, dass die Gegenseite
+// Daten bestätigt hat. Wer written nutzt, begrenzt die Verlängerungen
+// (Keepalive: keepaliveMaxSendOnlyExtensions). seenSince zählt weiterhin
+// nur den Empfang.
+type linkActivity struct {
+	// last - Abstand zu activityEpoch beim letzten Empfang (Nanosekunden)
+	last atomic.Int64
+	// written - Summe der Bytes aller abgeschlossenen Write-Aufrufe
+	written atomic.Int64
+}
+
+// touch vermerkt "jetzt kamen Daten an".
+//
+// @date 2026-12-18 14:10
+func (a *linkActivity) touch() {
+	a.last.Store(int64(time.Since(activityEpoch)))
+}
+
+// now liefert den aktuellen Zeitpunkt auf derselben Skala wie touch.
+//
+// @return int64 - Nanosekunden seit activityEpoch
+// @date 2026-12-18 14:10
+func (a *linkActivity) now() int64 {
+	return int64(time.Since(activityEpoch))
+}
+
+// seenSince meldet, ob seit dem Zeitpunkt mark (Wert von now) Daten
+// ankamen. Ohne Tracker (nil) immer false.
+//
+// @param mark - Zeitpunkt aus now()
+// @return bool - true, wenn danach etwas empfangen wurde
+// @date 2026-12-18 14:10
+func (a *linkActivity) seenSince(mark int64) bool {
+	return a != nil && a.last.Load() >= mark
+}
+
+// addWritten vermerkt n gesendete Bytes (abgeschlossenes Write).
+//
+// @param n - Anzahl Bytes
+// @date 2026-12-18 15:11
+func (a *linkActivity) addWritten(n int) {
+	if a != nil && n > 0 {
+		a.written.Add(int64(n))
+	}
+}
+
+// writtenBytes liefert die Summe der gesendeten Bytes (0 ohne Tracker).
+// Differenz zweier Werte = seitdem abgeschlossene Sendungen.
+//
+// @return int64 - Bytes
+// @date 2026-12-18 15:11
+func (a *linkActivity) writtenBytes() int64 {
+	if a == nil {
+		return 0
+	}
+	return a.written.Load()
+}
+
+// wrapDial liefert eine Dial-Funktion, deren Verbindungen jeden Empfang
+// an diesen Tracker melden.
+//
+// @param dial - ursprüngliche Dial-Funktion
+// @return tcpDialFunc - umhüllte Dial-Funktion
+// @date 2026-12-18 14:10
+func (a *linkActivity) wrapDial(dial tcpDialFunc) tcpDialFunc {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil || conn == nil {
+			return conn, err
+		}
+		return &activityConn{Conn: conn, activity: a}, nil
+	}
+}
+
+// activityConn ist eine TCP-Verbindung, die jeden Empfang und jede
+// abgeschlossene Sendung meldet. Alle übrigen Methoden (Deadlines, Close)
+// kommen unverändert von Conn.
+type activityConn struct {
+	net.Conn
+	activity *linkActivity
+}
+
+// Write schreibt wie Conn.Write und vermerkt die gesendeten Bytes.
+//
+// @param p - Daten
+// @return int - geschriebene Bytes
+// @return error - Schreibfehler
+// @date 2026-12-18 15:11
+func (c *activityConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.activity.addWritten(n)
+	return n, err
+}
+
+// Read liest wie Conn.Read und vermerkt empfangene Bytes.
+//
+// @param p - Puffer
+// @return int - gelesene Bytes
+// @return error - Lesefehler
+// @date 2026-12-18 14:10
+func (c *activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.activity.touch()
+	}
+	return n, err
+}
+
+// linkActivityKey ist der Kontext-Schlüssel für den Tracker einer Verbindung.
+type linkActivityKey struct{}
+
+// withLinkActivity hängt den Tracker an den Verbindungskontext (dialSSH ->
+// keepaliveLoop, ohne Signaturen zu ändern).
+//
+// @param ctx - Verbindungskontext
+// @param a - Tracker
+// @return context.Context - Kontext mit Tracker
+// @date 2026-12-18 14:10
+func withLinkActivity(ctx context.Context, a *linkActivity) context.Context {
+	return context.WithValue(ctx, linkActivityKey{}, a)
+}
+
+// linkActivityFrom holt den Tracker aus dem Kontext (nil, wenn keiner).
+//
+// @param ctx - Verbindungskontext
+// @return *linkActivity - Tracker oder nil
+// @date 2026-12-18 14:10
+func linkActivityFrom(ctx context.Context) *linkActivity {
+	a, _ := ctx.Value(linkActivityKey{}).(*linkActivity)
+	return a
 }

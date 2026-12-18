@@ -109,6 +109,12 @@ localhost:3306 -> remote:3306
 localhost:8080 -> remote:8080
 ```
 
+Tunnel verhalten sich wie `ssh -L` von OpenSSH:
+- Schließt der Server eine Verbindung (z. B. beendet ein Webserver eine untätige Keep-Alive-Verbindung), gibt ssh-easy das Schließen sofort in beide Richtungen an Browser oder Client weiter. Noch unterwegs befindliche Daten werden vorher zugestellt.
+- Das Öffnen einer Tunnelverbindung gibt nach 10 Sekunden ohne Lebenszeichen vom Server auf; solange Daten fließen, wächst die Frist mit (höchstens 60 Sekunden), weil das Öffnen auf langsamen Leitungen hinter laufenden Downloads wartet.
+- Eine tote Leitung wird nach spätestens etwa 1,5 Minuten erkannt, meist nach 40–70 s (keine Antwort auf den Keepalive und sonst nichts vom Server empfangen); ssh-easy verbindet dann automatisch neu (siehe Auto-Reconnect). Ein laufender Download löst keinen Fehlalarm aus, ebenso wenig ein großer Upload über eine langsame Leitung (z. B. ein SQL-Import in phpMyAdmin): gesendete Daten zählen als Lebenszeichen.
+- Versionen vor v0.97 gaben das Schließen nicht weiter: Bei Webservern, die untätige Verbindungen beenden (nginx nach 75 Sekunden), konnten einzelne Dateien im Browser minutenlang „pending“ bleiben. Umgehung für ältere Versionen: `keepalive_timeout 600s;` in nginx.
+
 ### Gruppen
 
 Ein Doppelpunkt im Verbindungsnamen trennt Gruppe und Eintrag. `Büro:Server1` und `Büro:NAS` erscheinen als Gruppe **Büro** mit den Einträgen *Server1* und *NAS*. Getrennt wird nur am ersten Doppelpunkt (`Büro:Rack:1` → Gruppe *Büro*, Eintrag *Rack:1*). Vor und nach dem Doppelpunkt muss Text stehen. Ein grüner Punkt an der Gruppe bedeutet: mindestens ein Eintrag ist verbunden. Eine neu angelegte Verbindung ist sofort ausgewählt (ihre Gruppe wird aufgeklappt).

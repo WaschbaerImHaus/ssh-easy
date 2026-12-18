@@ -1,14 +1,14 @@
 // Paket main - SSH-Hilfsfunktionen für ssh-easy
 //
-// Tunnel-Verwaltung, Disconnect-Logik, SSH-Key-Generierung und
-// automatisches Key-Deployment auf Remote-Server.
+// Disconnect-Logik, SSH-Key-Generierung und automatisches Key-Deployment
+// auf Remote-Server. Die Tunnel (Local Port Forwarding) stehen seit
+// Build 97 in ssh_tunnel.go.
 //
 // @author Kurt Ingwer
-// @date   2026-10-30 16:23
+// @date   2026-12-18 14:10
 package main
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
@@ -17,8 +17,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -51,79 +49,6 @@ func (e *HostKeyChangedError) Error() string {
 	return fmt.Sprintf("HOST-KEY GEÄNDERT für %s! Möglicher MITM-Angriff.", e.Hostname)
 }
 
-// startTunnel startet einen einzelnen Local-Port-Forwarding-Tunnel.
-// Lauscht auf localhost:localPort und leitet Verbindungen an den
-// Remote-Server auf remotePort weiter.
-//
-// @param ctx - Kontext zum Beenden des Tunnels
-// @param client - Aktiver SSH-Client
-// @param tunnel - Tunnel-Konfiguration
-// @return net.Listener - Der lokale Listener
-// @return error - Fehler beim Starten
-// @date   2026-03-07 21:00
-func startTunnel(ctx context.Context, client *ssh.Client, tunnel TunnelConfig) (net.Listener, error) {
-	// Lokalen Listener auf 127.0.0.1 starten (nie auf 0.0.0.0!)
-	localAddr := fmt.Sprintf("127.0.0.1:%d", tunnel.LocalPort)
-	listener, err := net.Listen("tcp", localAddr)
-	if err != nil {
-		return nil, fmt.Errorf("Port %d konnte nicht geöffnet werden: %w", tunnel.LocalPort, err)
-	}
-
-	// Remote-Adresse (immer localhost auf dem Remote-Server)
-	remoteAddr := fmt.Sprintf("127.0.0.1:%d", tunnel.RemotePort)
-
-	// Goroutine für eingehende Verbindungen
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				listener.Close()
-				return
-			default:
-				localConn, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				go handleTunnelConnection(localConn, client, remoteAddr)
-			}
-		}
-	}()
-
-	return listener, nil
-}
-
-// handleTunnelConnection leitet Daten bidirektional zwischen der lokalen
-// und der Remote-Verbindung weiter.
-//
-// @param localConn - Lokale TCP-Verbindung
-// @param client - SSH-Client für die Remote-Verbindung
-// @param remoteAddr - Zieladresse auf dem Remote-Server
-// @date   2026-03-07 21:00
-func handleTunnelConnection(localConn net.Conn, client *ssh.Client, remoteAddr string) {
-	defer localConn.Close()
-
-	remoteConn, err := client.Dial("tcp", remoteAddr)
-	if err != nil {
-		return
-	}
-	defer remoteConn.Close()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		io.Copy(remoteConn, localConn)
-	}()
-
-	go func() {
-		defer wg.Done()
-		io.Copy(localConn, remoteConn)
-	}()
-
-	wg.Wait()
-}
-
 // appendKnownHost fügt einen neuen Host-Key zur known_hosts-Datei hinzu.
 //
 // @param path - Pfad zur known_hosts-Datei
@@ -148,10 +73,30 @@ func appendKnownHost(path string, hostname string, key ssh.PublicKey) error {
 }
 
 // DisconnectSSH beendet eine aktive SSH-Verbindung und alle zugehörigen Tunnel.
+// Schreibt Connected ohne Sperre: nur für Status, die (noch) niemand
+// anderes sieht. Für Status im SSHManager gilt seit Build 97: Connected
+// unter m.mu auf false setzen, danach releaseConnection AUSSERHALB der
+// Sperre (ssh.Client.Close wartet auf interne Goroutinen und kann dauern).
 //
 // @param status - Status der zu beendenden Verbindung
-// @date   2026-03-07 21:00
+// @date   2026-12-18 14:10
 func DisconnectSSH(status *ConnectionStatus) {
+	if status == nil {
+		return
+	}
+	status.Connected = false
+	releaseConnection(status)
+}
+
+// releaseConnection schließt Kontext, Tunnel-Listener und SSH-Client eines
+// Status, ohne Connected anzufassen. Liest nur Felder, die nach dem Aufbau
+// nie mehr geändert werden (Cancel, Listeners, SSHClient); mehrfacher und
+// gleichzeitiger Aufruf ist unschädlich (alle Close-Aufrufe sind
+// idempotent bzw. liefern nur einen ignorierten Fehler).
+//
+// @param status - Status der zu beendenden Verbindung (nil = nichts tun)
+// @date   2026-12-18 14:10
+func releaseConnection(status *ConnectionStatus) {
 	if status == nil {
 		return
 	}
@@ -167,8 +112,6 @@ func DisconnectSSH(status *ConnectionStatus) {
 	if status.SSHClient != nil {
 		status.SSHClient.Close()
 	}
-
-	status.Connected = false
 }
 
 // GenerateSSHKey erzeugt ein neues Ed25519-Schlüsselpaar und speichert es.

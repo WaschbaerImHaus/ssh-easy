@@ -5,7 +5,7 @@
 // Auto-Connect (Agent + alle verfügbaren Keys) ohne Nutzerabfrage.
 //
 // @author Kurt Ingwer
-// @date   2026-10-31 02:06
+// @date   2026-12-18 14:17
 package main
 
 import (
@@ -551,7 +551,7 @@ const maxListedTunnelPorts = 2
 // @param conn - Verbindung
 // @param base - Grundstil der Zeile (normal oder ausgewählt)
 // @return string - Gerenderte Anzeige (leer ohne aktive Tunnel)
-// @date   2026-10-16 10:00
+// @date   2026-12-18 14:17
 func (m AppModel) renderTunnelSummary(conn Connection, base lipgloss.Style) string {
 	ports := make([]int, 0, len(conn.Tunnels))
 	for _, t := range conn.Tunnels {
@@ -564,10 +564,12 @@ func (m AppModel) renderTunnelSummary(conn Connection, base lipgloss.Style) stri
 	}
 
 	// Fehlgeschlagene Tunnel nur bei bestehender Verbindung markieren
-	var status *ConnectionStatus
+	// ConnectedStatus liefert den Status nur bei bestehender Verbindung,
+	// Nachschlagen und Prüfen von Connected in EINER Sperre (Build 97):
+	// Keepalive und Reconnect schreiben das Feld aus einer anderen Goroutine
 	var usedPorts map[int]string
-	if s, ok := m.sshManager.GetStatus(conn.ID); ok && s != nil && s.Connected {
-		status = s
+	status := m.sshManager.ConnectedStatus(conn.ID)
+	if status != nil {
 		usedPorts = m.sshManager.GetUsedLocalPorts(conn.ID)
 	}
 	failStyle := base.Foreground(lipgloss.Color("196"))

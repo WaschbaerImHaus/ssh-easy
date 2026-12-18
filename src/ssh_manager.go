@@ -4,9 +4,11 @@
 // SSH-Agent-Unterstützung. Implementiert automatische Key-Erkennung:
 // Beim Verbinden werden SSH-Agent und alle verfügbaren Keys automatisch
 // ausprobiert, ohne den Benutzer nach der Methode zu fragen.
+// Build 97: Keepalive mit Antwortfrist (tote Leitung nach höchstens 50 s
+// erkannt), Reconnect verwirft Ergebnisse getrennter Verbindungen.
 //
 // @author Kurt Ingwer
-// @date   2026-12-07 13:45
+// @date   2026-12-18 14:10
 package main
 
 import (
@@ -30,8 +32,32 @@ import (
 const (
 	// KeepaliveInterval - Intervall zwischen Keepalive-Paketen
 	KeepaliveInterval = 30 * time.Second
-	// KeepaliveTimeout - Timeout für Keepalive-Antwort
-	KeepaliveTimeout = 10 * time.Second
+	// KeepaliveTimeout - Frist für die Keepalive-Antwort (Build 97; davor
+	// war die Konstante ungenutzt). Nach jeder Frist ohne Antwort wird
+	// geprüft, ob die Leitung lebt (Empfang, begrenzt auch Sendebeleg).
+	// Tot nach keepaliveMaxMissed Fristen in Folge ohne jedes Lebenszeichen:
+	// erkannt nach 40-70 s (Intervall 30 s + 2 x 20 s), mit einer
+	// Sende-Verlängerung beim Abriss höchstens etwa 90 s.
+	KeepaliveTimeout = 20 * time.Second
+	// keepaliveMaxMissed - so viele Fristen in Folge ohne Antwort und ohne
+	// Lebenszeichen, dann gilt die Leitung als tot (wie ServerAliveCountMax
+	// von OpenSSH; Review Build 97). Eine einzelne verpasste Frist, z. B.
+	// direkt nach dem Aufwachen aus dem Ruhezustand, löst keinen Reconnect aus.
+	keepaliveMaxMissed = 2
+	// keepaliveMaxSendOnlyExtensions - so oft verlängert ein bloßer
+	// Sendebeleg (abgeschlossene Writes, siehe linkActivity) die Frist.
+	// Ein großer Upload über eine langsame Leitung (Keepalive steckt hinter
+	// bis zu 2 MiB Kanaldaten) bleibt so verbunden; auf einer toten Leitung
+	// ist der Sendepuffer bald voll, dann fehlt auch dieser Beleg.
+	keepaliveMaxSendOnlyExtensions = 3
+	// keepaliveSendProofBytes - erst mehr als so viele fertig gesendete
+	// Bytes seit der letzten Prüfung gelten als Sendebeleg. Der eigene
+	// Keepalive und einzelne kleine Anfragen (je etwa 100 Bytes bis 1 KiB)
+	// passen auch auf toter Leitung noch in den Sendepuffer und zählen nicht.
+	keepaliveSendProofBytes = 16 * 1024
+	// reconnectStopWait - so lange warten Connect* höchstens, bis ein
+	// abgebrochener Reconnect seine Tunnel-Ports freigegeben hat
+	reconnectStopWait = 5 * time.Second
 	// ReconnectMaxRetries - Maximale Anzahl Reconnect-Versuche
 	ReconnectMaxRetries = 5
 	// ReconnectDelay - Wartezeit zwischen Reconnect-Versuchen
@@ -55,6 +81,16 @@ type SSHManager struct {
 	resolver *hostResolver
 	// dialTCP baut TCP-Verbindungen auf (austauschbar für Tests)
 	dialTCP tcpDialFunc
+	// keepaliveInterval / keepaliveTimeout - Testnaht (0 = Konstanten
+	// KeepaliveInterval / KeepaliveTimeout)
+	keepaliveInterval time.Duration
+	keepaliveTimeout  time.Duration
+	// runningReconnects - Fertig-Kanäle laufender Reconnects je Verbindungs-ID.
+	// Ein Kanal wird geschlossen, wenn sein Reconnect beendet ist und alles
+	// Eigene (auch verworfene Tunnel-Ports) freigegeben hat. Je ID statt am
+	// Eintrag, weil Disconnect den Eintrag sofort entfernt ("x", dann sofort
+	// Enter). Nur unter mu; wird bei Bedarf angelegt.
+	runningReconnects map[string][]chan struct{}
 }
 
 // ManagedConnection erweitert ConnectionStatus um Reconnect-Informationen.
@@ -73,6 +109,9 @@ type ManagedConnection struct {
 	reconnectCount int
 	// Ob Reconnect aktiv versucht wird
 	reconnecting bool
+	// reconnectCancel bricht den laufenden Reconnect ab (nil = keiner).
+	// Nur unter SSHManager.mu lesen/schreiben.
+	reconnectCancel context.CancelFunc
 }
 
 // clearPassword überschreibt das gespeicherte Passwort mit Nullen.
@@ -132,8 +171,11 @@ func (m *SSHManager) Shutdown() {
 // @param conn - Die Verbindungskonfiguration
 // @return *ConnectionStatus - Status der aufgebauten Verbindung
 // @return error - Fehler wenn keine Methode funktioniert
-// @date   2026-10-21 19:45
+// @date   2026-12-18 15:11
 func (m *SSHManager) ConnectAuto(conn Connection) (*ConnectionStatus, error) {
+	// Laufenden Reconnect bzw. alte Verbindung dieser ID zuerst beenden,
+	// damit deren Tunnel-Ports frei sind (Review Build 97, M1)
+	m.disconnectAndWait(conn.ID)
 	ctx, status, err := m.dialAuto(conn)
 	if err != nil {
 		return nil, err
@@ -560,8 +602,10 @@ func (m *SSHManager) ClearAuthCache(connID string) {
 // @param password - Das eingegebene Passwort
 // @return *ConnectionStatus - Status der aufgebauten Verbindung
 // @return error - Fehler beim Verbindungsaufbau
-// @date   2026-10-21 19:45
+// @date   2026-12-18 15:11
 func (m *SSHManager) ConnectWithPassword(conn Connection, password string) (*ConnectionStatus, error) {
+	// Alten Eintrag/Reconnect zuerst beenden (siehe ConnectAuto)
+	m.disconnectAndWait(conn.ID)
 	ctx, status, err := m.dialPassword(conn, password)
 	if err != nil {
 		return nil, err
@@ -617,9 +661,11 @@ func (m *SSHManager) dialPassword(conn Connection, password string) (context.Con
 // @param password - Passwort oder Key-Passphrase
 // @return *ConnectionStatus - Status der aufgebauten Verbindung
 // @return error - Fehler beim Verbindungsaufbau
-// @date   2026-12-07 13:45
+// @date   2026-12-18 15:11
 func (m *SSHManager) Connect(conn Connection, password string) (*ConnectionStatus, error) {
 	m.logger.Info("Verbinde zu %s@%s:%d ...", conn.User, conn.Host, conn.Port)
+	// Alten Eintrag/Reconnect zuerst beenden (siehe ConnectAuto)
+	m.disconnectAndWait(conn.ID)
 
 	authMethods, err := m.buildAuthMethods(conn, password)
 	if err != nil {
@@ -670,8 +716,26 @@ func legacyClientAuthMethod(authType AuthMethod) ClientAuthMethod {
 // @return context.Context - Kontext (für Keepalive-Loop)
 // @return *ConnectionStatus - Verbindungsstatus
 // @return error - Fehler beim Verbinden (Netzwerkfehler als *networkError)
-// @date   2026-12-07 13:45
+// @date   2026-12-18 14:10
 func (m *SSHManager) dialSSH(conn Connection, methods []ssh.AuthMethod, timeout time.Duration, authKind ClientAuthMethod) (context.Context, *ConnectionStatus, error) {
+	return m.dialSSHContext(context.Background(), conn, methods, timeout, authKind)
+}
+
+// dialSSHContext ist dialSSH mit Abbruch-Kontext (Review Build 97, M1):
+// Endet abort, bricht der Aufbau ab, und es werden KEINE Tunnel-Ports
+// gebunden. Der zurückgegebene Verbindungskontext hängt nicht an abort
+// (eine fertige Verbindung lebt unabhängig davon weiter).
+//
+// @param abort - Abbruch-Kontext (z. B. eines Reconnects)
+// @param conn - Verbindungskonfiguration
+// @param methods - SSH-Authentifizierungsmethoden
+// @param timeout - Frist für den TCP-Aufbau
+// @param authKind - Anmeldeart oder ClientAuthUnknown (siehe dialSSH)
+// @return context.Context - Kontext (für Keepalive-Loop und Tunnel)
+// @return *ConnectionStatus - Verbindungsstatus
+// @return error - Fehler beim Verbinden oder abort.Err()
+// @date   2026-12-18 15:11
+func (m *SSHManager) dialSSHContext(abort context.Context, conn Connection, methods []ssh.AuthMethod, timeout time.Duration, authKind ClientAuthMethod) (context.Context, *ConnectionStatus, error) {
 	// Konfiguration erst nach der Namensauflösung bauen: Stammt die Adresse
 	// vom öffentlichen Fallback-DNS, wird keinem unbekannten Host-Key vertraut
 	// Der beim ersten Schlüsseltausch akzeptierte Host-Key wird gemerkt
@@ -698,14 +762,28 @@ func (m *SSHManager) dialSSH(conn Connection, methods []ssh.AuthMethod, timeout 
 		}, nil
 	}
 
-	client, err := dialSSHClient(m.resolver, m.dialTCP, conn.Host, conn.Port, timeout, newConfig)
+	// Jeder Empfang auf der TCP-Verbindung zählt als Lebenszeichen
+	// (Keepalive: keine Fehlalarme, wenn die Antwort hinter Daten steckt)
+	activity := &linkActivity{}
+	dialTCP := m.dialTCP
+	if dialTCP == nil {
+		dialTCP = defaultTCPDial
+	}
+	client, err := dialSSHClientContext(abort, m.resolver, activity.wrapDial(dialTCP), conn.Host, conn.Port, timeout, newConfig)
 	if err != nil {
+		return nil, nil, err
+	}
+	// Abgebrochen, während der Aufbau gerade fertig wurde: keine Tunnel
+	// binden (ihre Ports braucht womöglich gleich eine neue Verbindung)
+	if err := abort.Err(); err != nil {
+		client.Close()
 		return nil, nil, err
 	}
 	recordClientHostKey(client, conn, verifiedHostKey)
 	recordClientAuthMethod(client, authKind)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	ctx = withLinkActivity(ctx, activity)
 
 	status := &ConnectionStatus{
 		Connected:    true,
@@ -720,7 +798,7 @@ func (m *SSHManager) dialSSH(conn Connection, methods []ssh.AuthMethod, timeout 
 		if !tunnel.Enabled {
 			continue
 		}
-		listener, err := startTunnel(ctx, client, tunnel)
+		listener, err := startTunnel(ctx, client, tunnel, m.logger)
 		if err != nil {
 			m.logger.Warn("Tunnel localhost:%d fehlgeschlagen: %v", tunnel.LocalPort, err)
 			status.TunnelErrors[tunnel.LocalPort] = err.Error()
@@ -740,7 +818,7 @@ func (m *SSHManager) dialSSH(conn Connection, methods []ssh.AuthMethod, timeout 
 // @param status - Verbindungsstatus
 // @param password - Passwort (für Reconnect, leerer String wenn nicht verfügbar)
 // @param ctx - Kontext für Keepalive-Loop
-// @date   2026-04-19 12:00
+// @date   2026-12-18 15:11
 func (m *SSHManager) registerConnection(conn Connection, status *ConnectionStatus, password string, ctx context.Context) {
 	// String → []byte kopiert den Inhalt in ein beschreibbares Slice.
 	// Nur so kann clearPassword() den Speicher später wirklich überschreiben.
@@ -755,9 +833,27 @@ func (m *SSHManager) registerConnection(conn Connection, status *ConnectionStatu
 		password: pwCopy,
 	}
 
+	// Vorhandenen Eintrag derselben ID freigeben (Review Build 97, M1):
+	// Passwort löschen, Reconnect abbrechen, alte Verbindung schließen.
+	// Normalerweise hat Connect* ihn schon mit disconnectAndWait beendet.
 	m.mu.Lock()
+	old := m.connections[conn.ID]
 	m.connections[conn.ID] = managed
+	var oldStatus *ConnectionStatus
+	var oldCancel context.CancelFunc
+	if old != nil {
+		old.clearPassword()
+		oldCancel = old.reconnectCancel
+		if old.Status != nil && old.Status != status {
+			oldStatus = old.Status
+			oldStatus.Connected = false
+		}
+	}
 	m.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	releaseConnection(oldStatus)
 
 	go m.keepaliveLoop(ctx, conn.ID)
 }
@@ -916,31 +1012,103 @@ func IsNetworkError(err error) bool {
 
 // Disconnect trennt eine SSH-Verbindung und entfernt sie aus dem Manager.
 // Das gespeicherte Passwort wird dabei mit Nullen überschrieben, damit es
-// nicht länger als nötig im Speicher verbleibt.
+// nicht länger als nötig im Speicher verbleibt. Ein laufender Reconnect
+// wird abgebrochen (Review Build 97, M1); Disconnect wartet aber nicht auf
+// sein Ende (wird aus der Oberfläche aufgerufen, darf nicht blockieren).
+//
+// Sperren (Build 97): Entfernen, Passwort löschen und Connected=false
+// geschehen unter m.mu - ein gleichzeitig laufender reconnect liest
+// Passwort und Status ebenfalls unter m.mu. Das eigentliche Schließen
+// (releaseConnection, u. a. ssh.Client.Close) läuft außerhalb der Sperre,
+// weil es auf interne Goroutinen wartet.
 //
 // @param id - ID der zu trennenden Verbindung
-// @date   2026-04-19 12:00
+// @date   2026-12-18 15:11
 func (m *SSHManager) Disconnect(id string) {
 	m.mu.Lock()
 	managed, ok := m.connections[id]
-	if ok {
-		delete(m.connections, id)
-	}
-	m.mu.Unlock()
-
 	if !ok {
+		m.mu.Unlock()
 		return
 	}
-
+	delete(m.connections, id)
 	// Passwort aus dem Speicher löschen (Defense-in-Depth gegen RAM-Dumps)
 	managed.clearPassword()
+	status := managed.Status
+	if status != nil {
+		status.Connected = false
+	}
+	cancelReconnect := managed.reconnectCancel
+	m.mu.Unlock()
 
-	if managed.Status == nil {
+	if cancelReconnect != nil {
+		cancelReconnect()
+	}
+	if status != nil {
+		m.logger.Info("Trenne Verbindung %s", managed.Config.Name)
+		releaseConnection(status)
+	}
+}
+
+// disconnectAndWait trennt die Verbindung (falls vorhanden) und wartet
+// insgesamt höchstens reconnectStopWait, bis alle Reconnects dieser ID
+// beendet sind und ihre Tunnel-Ports freigegeben haben - auch solche, die
+// ein früheres Disconnect bereits abgebrochen hat. Für Connect* (laufen
+// im Hintergrund, nie im Update der Oberfläche).
+//
+// @param id - Verbindungs-ID
+// @date   2026-12-18 15:11
+func (m *SSHManager) disconnectAndWait(id string) {
+	m.Disconnect(id)
+
+	m.mu.RLock()
+	pending := append([]chan struct{}(nil), m.runningReconnects[id]...)
+	m.mu.RUnlock()
+	if len(pending) == 0 {
 		return
 	}
+	timer := time.NewTimer(reconnectStopWait)
+	defer timer.Stop()
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-timer.C:
+			m.logger.Warn("Reconnect für %s endet nicht rechtzeitig; Tunnel-Ports können belegt sein", id)
+			return
+		}
+	}
+}
 
-	m.logger.Info("Trenne Verbindung %s", managed.Config.Name)
-	DisconnectSSH(managed.Status)
+// trackReconnectLocked vermerkt einen laufenden Reconnect (unter m.mu aufrufen).
+//
+// @param id - Verbindungs-ID
+// @param done - Fertig-Kanal des Reconnects
+// @date   2026-12-18 15:11
+func (m *SSHManager) trackReconnectLocked(id string, done chan struct{}) {
+	if m.runningReconnects == nil {
+		m.runningReconnects = make(map[string][]chan struct{})
+	}
+	m.runningReconnects[id] = append(m.runningReconnects[id], done)
+}
+
+// untrackReconnectLocked entfernt einen beendeten Reconnect (unter m.mu aufrufen).
+//
+// @param id - Verbindungs-ID
+// @param done - Fertig-Kanal des Reconnects
+// @date   2026-12-18 15:11
+func (m *SSHManager) untrackReconnectLocked(id string, done chan struct{}) {
+	list := m.runningReconnects[id]
+	for i, ch := range list {
+		if ch == done {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(m.runningReconnects, id)
+	} else {
+		m.runningReconnects[id] = list
+	}
 }
 
 // DisconnectAll trennt alle aktiven Verbindungen.
@@ -977,13 +1145,37 @@ func (m *SSHManager) GetStatus(id string) (*ConnectionStatus, bool) {
 }
 
 // IsConnected prüft ob eine Verbindung aktiv ist.
+// Liest Connected unter der Lesesperre (Build 97): Keepalive und Reconnect
+// schreiben das Feld unter der Schreibsperre.
 //
 // @param id - Verbindungs-ID
 // @return bool - Ob verbunden
-// @date   2026-03-15 00:00
+// @date   2026-12-18 14:10
 func (m *SSHManager) IsConnected(id string) bool {
-	status, ok := m.GetStatus(id)
-	return ok && status != nil && status.Connected
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	managed, ok := m.connections[id]
+	return ok && managed.Status != nil && managed.Status.Connected
+}
+
+// ConnectedStatus liefert den Status einer Verbindung nur, wenn sie gerade
+// verbunden ist - Nachschlagen und Prüfen von Connected in EINER Sperre.
+// Für die Oberfläche: Die übrigen Felder des Status (SSHClient, Listeners,
+// TunnelErrors, Cancel) ändern sich nach dem Aufbau nicht mehr; ein
+// Reconnect ersetzt den ganzen Status. Connected selbst danach nur über
+// IsConnected oder erneut ConnectedStatus lesen.
+//
+// @param id - Verbindungs-ID
+// @return *ConnectionStatus - Status oder nil (unbekannt oder getrennt)
+// @date   2026-12-18 14:10
+func (m *SSHManager) ConnectedStatus(id string) *ConnectionStatus {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	managed, ok := m.connections[id]
+	if !ok || managed.Status == nil || !managed.Status.Connected {
+		return nil
+	}
+	return managed.Status
 }
 
 // GetUsedLocalPorts gibt alle lokalen Ports zurück, die von anderen aktiven
@@ -1162,38 +1354,192 @@ func (m *SSHManager) getHostKeyCallback(allowNewHosts bool) (ssh.HostKeyCallback
 // keepaliveLoop sendet regelmäßig Keepalive-Pakete und erkennt
 // Verbindungsabbrüche. Bei Abbruch wird automatisch ein Reconnect versucht.
 //
-// @param ctx - Kontext zum Beenden
+// Seit Build 97 mit Antwortfrist: Früher wartete SendRequest auf einer
+// toten Leitung (Netz weg, kein RST) bis zum TCP-Timeout des
+// Betriebssystems (Linux rund 15 Minuten). Regeln (nach dem Review):
+//   - Höchstens ein Keepalive ist unterwegs; nach jeder Frist
+//     (keepaliveTimeout) ohne Antwort wird geprüft:
+//   - Empfang seit der letzten Prüfung: Leitung lebt (Antwort steckt hinter
+//     Download-Daten), Zähler zurück.
+//   - Sonst mehr als keepaliveSendProofBytes fertig gesendet: Leitung lebt
+//     vermutlich (großer Upload über langsame Leitung) - höchstens
+//     keepaliveMaxSendOnlyExtensions Mal.
+//   - Sonst zählt die Frist als verpasst; nach keepaliveMaxMissed
+//     verpassten Fristen in Folge ist die Verbindung tot.
+//
+// @param ctx - Kontext zum Beenden (trägt den Lebenszeichen-Tracker)
 // @param connID - ID der zu überwachenden Verbindung
-// @date   2026-03-15 00:00
+// @date   2026-12-18 15:11
 func (m *SSHManager) keepaliveLoop(ctx context.Context, connID string) {
-	ticker := time.NewTicker(KeepaliveInterval)
+	activity := linkActivityFrom(ctx)
+	timeout := m.keepaliveTimeoutOrDefault()
+	ticker := time.NewTicker(m.keepaliveIntervalOrDefault())
 	defer ticker.Stop()
+
+	// pending liefert das Ergebnis des laufenden Keepalives (nil = keiner)
+	var pending chan error
+	// watched - Status, dessen Client den laufenden Keepalive sendet
+	var watched *ConnectionStatus
+	// Marken der letzten Prüfung (Empfang: Zeit, Senden: Bytesumme)
+	var readMark, writeMark int64
+	// missed / sendOnly - verpasste Fristen bzw. Verlängerungen nur
+	// durch Senden seit dem letzten Lebenszeichen
+	var missed, sendOnly int
+	// deadline feuert, wenn die Antwortfrist abläuft (nil = keine Frist)
+	var deadline <-chan time.Time
+	var deadlineTimer *time.Timer
+	defer func() {
+		if deadlineTimer != nil {
+			deadlineTimer.Stop()
+		}
+	}()
+	// armDeadline setzt die Marken und startet die nächste Frist
+	armDeadline := func() {
+		readMark = activity.now()
+		writeMark = activity.writtenBytes()
+		if deadlineTimer != nil {
+			deadlineTimer.Stop()
+		}
+		deadlineTimer = time.NewTimer(timeout)
+		deadline = deadlineTimer.C
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+
+		case err := <-pending:
+			pending = nil
+			deadline = nil
+			missed, sendOnly = 0, 0
+			if err != nil {
+				m.keepaliveFailedFor(ctx, connID, watched, err)
+				return
+			}
+
+		case <-deadline:
+			switch {
+			case activity.seenSince(readMark):
+				// Daten kommen an: Leitung lebt
+				missed, sendOnly = 0, 0
+			case activity.writtenBytes()-writeMark > keepaliveSendProofBytes &&
+				sendOnly < keepaliveMaxSendOnlyExtensions:
+				// Gesendetes wurde abgenommen: begrenzt weiter warten
+				sendOnly++
+			default:
+				missed++
+				if missed >= keepaliveMaxMissed {
+					m.keepaliveFailedFor(ctx, connID, watched,
+						fmt.Errorf("keine Antwort und kein Lebenszeichen in %d Fristen zu je %v", missed, timeout))
+					return
+				}
+			}
+			armDeadline()
+
 		case <-ticker.C:
+			if pending != nil {
+				// Vorheriger Keepalive läuft noch (Frist überwacht ihn)
+				continue
+			}
 			m.mu.RLock()
 			managed, ok := m.connections[connID]
+			var status *ConnectionStatus
+			if ok && managed.Status != nil && managed.Status.Connected {
+				status = managed.Status
+			}
 			m.mu.RUnlock()
-
-			if !ok || managed.Status == nil || !managed.Status.Connected {
+			if status == nil || status.SSHClient == nil {
 				return
 			}
 
-			// Keepalive-Paket senden (SSH Global Request)
-			_, _, err := managed.Status.SSHClient.SendRequest("keepalive@ssh-easy", true, nil)
-			if err != nil {
-				m.logger.Warn("Keepalive fehlgeschlagen für %s: %v", managed.Config.Name, err)
-				managed.Status.Connected = false
-
-				// Reconnect versuchen
-				go m.reconnect(connID)
-				return
-			}
+			// Keepalive-Paket senden (SSH Global Request). Die Goroutine
+			// endet spätestens, wenn der Client geschlossen wird
+			// (Reconnect/Trennen); der Kanal ist gepuffert.
+			client := status.SSHClient
+			result := make(chan error, 1)
+			pending = result
+			watched = status
+			missed, sendOnly = 0, 0
+			go func() {
+				_, _, err := client.SendRequest("keepalive@ssh-easy", true, nil)
+				result <- err
+			}()
+			armDeadline()
 		}
 	}
+}
+
+// keepaliveFailed meldet die AKTUELLE Verbindung der ID als getrennt und
+// startet den Reconnect. Nur für Aufrufer außerhalb der Keepalive-Schleife
+// (Tests); die Schleife nutzt keepaliveFailedFor.
+//
+// @param connID - ID der Verbindung
+// @param err - Grund
+// @date   2026-12-18 15:11
+func (m *SSHManager) keepaliveFailed(connID string, err error) {
+	m.mu.RLock()
+	var current *ConnectionStatus
+	if managed, ok := m.connections[connID]; ok {
+		current = managed.Status
+	}
+	m.mu.RUnlock()
+	m.keepaliveFailedFor(context.Background(), connID, current, err)
+}
+
+// keepaliveFailedFor meldet die Verbindung als getrennt und startet den
+// Reconnect - aber nur, wenn die überwachte Verbindung noch aktuell ist
+// (Review Build 97, N1): Ist ctx schon beendet (getrennt oder Reconnect
+// fertig) oder gehört der Eintrag inzwischen zu einem anderen Status
+// (neu verbunden), wird nichts angefasst. Sonst könnte ein verspäteter
+// Fehler der alten Verbindung einen gesunden neuen Eintrag abreißen.
+//
+// @param ctx - Kontext der überwachten Verbindung
+// @param connID - ID der Verbindung
+// @param expected - überwachter Status (nil = nichts tun)
+// @param err - Grund
+// @date   2026-12-18 15:11
+func (m *SSHManager) keepaliveFailedFor(ctx context.Context, connID string, expected *ConnectionStatus, err error) {
+	// Unter Schreibsperre prüfen und markieren: IsConnected/GetStatus
+	// lesen unter der Lesesperre
+	m.mu.Lock()
+	managed, ok := m.connections[connID]
+	current := ok && expected != nil && managed.Status == expected && ctx.Err() == nil
+	if current {
+		managed.Status.Connected = false
+	}
+	m.mu.Unlock()
+	if !current {
+		return
+	}
+	m.logger.Warn("Keepalive fehlgeschlagen für %s: %v", managed.Config.Name, err)
+
+	// Reconnect versuchen
+	go m.reconnect(connID)
+}
+
+// keepaliveIntervalOrDefault liefert den Keepalive-Abstand (Testnaht:
+// SSHManager.keepaliveInterval, 0 = KeepaliveInterval).
+//
+// @return time.Duration - Abstand
+// @date   2026-12-18 14:10
+func (m *SSHManager) keepaliveIntervalOrDefault() time.Duration {
+	if m.keepaliveInterval > 0 {
+		return m.keepaliveInterval
+	}
+	return KeepaliveInterval
+}
+
+// keepaliveTimeoutOrDefault liefert die Antwortfrist (Testnaht:
+// SSHManager.keepaliveTimeout, 0 = KeepaliveTimeout).
+//
+// @return time.Duration - Frist
+// @date   2026-12-18 14:10
+func (m *SSHManager) keepaliveTimeoutOrDefault() time.Duration {
+	if m.keepaliveTimeout > 0 {
+		return m.keepaliveTimeout
+	}
+	return KeepaliveTimeout
 }
 
 // reconnect versucht eine abgebrochene Verbindung wiederherzustellen.
@@ -1202,9 +1548,15 @@ func (m *SSHManager) keepaliveLoop(ctx context.Context, connID string) {
 // Anmeldeart: Auto-Auth bietet eine gemischte Liste an (Agent und Schlüssel
 // in einem Versuch) -> ClientAuthUnknown; das Passwort -> ClientAuthPassword,
 // wenn der Server es wirklich abgefragt hat.
+// Seit Build 97: Ein Ergebnis wird nur übernommen, wenn der Eintrag noch
+// derselbe ist; sonst wird die neue Verbindung sofort geschlossen.
+// Seit dem Review (M1): Disconnect bricht den Reconnect über
+// reconnectCancel ab (auch mitten im Verbindungsaufbau, dann werden keine
+// Tunnel gebunden); der Fertig-Kanal in runningReconnects meldet das
+// Ende, nachdem alles Eigene freigegeben ist.
 //
 // @param connID - ID der wiederherzustellenden Verbindung
-// @date   2026-12-07 13:45
+// @date   2026-12-18 15:11
 func (m *SSHManager) reconnect(connID string) {
 	m.mu.Lock()
 	managed, ok := m.connections[connID]
@@ -1218,33 +1570,72 @@ func (m *SSHManager) reconnect(connID string) {
 		m.mu.Unlock()
 		return
 	}
+	abort, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	managed.reconnecting = true
 	managed.reconnectCount = 0
+	managed.reconnectCancel = cancel
+	m.trackReconnectLocked(connID, done)
+	// Alte Verbindung als getrennt markieren (Leser und Disconnect
+	// arbeiten unter m.mu); geschlossen wird außerhalb der Sperre, weil
+	// ssh.Client.Close auf interne Goroutinen warten kann
+	oldStatus := managed.Status
+	if oldStatus != nil {
+		oldStatus.Connected = false
+	}
 	m.mu.Unlock()
 
-	m.logger.Info("Starte Reconnect für %s...", managed.Config.Name)
+	// Aufräumen am Ende: Zustand zurücksetzen, DANACH done schließen
+	// (wer auf done wartet, findet die Ports frei vor). Nach einer
+	// Übernahme hat die Übernahme selbst reconnecting/reconnectCancel schon
+	// zurückgesetzt (gleiche Sperre); dann hier nicht mehr anfassen - ein
+	// inzwischen neu gestarteter Reconnect gehört nicht uns.
+	adopted := false
+	defer func() {
+		cancel()
+		m.mu.Lock()
+		if !adopted {
+			managed.reconnecting = false
+			managed.reconnectCancel = nil
+		}
+		m.untrackReconnectLocked(connID, done)
+		m.mu.Unlock()
+		close(done)
+	}()
+	// Shutdown bricht ebenfalls ab
+	stopShutdownWatch := m.cancelOnShutdown(abort, cancel)
+	defer stopShutdownWatch()
 
-	// Alte Verbindung aufräumen
-	DisconnectSSH(managed.Status)
+	m.logger.Info("Starte Reconnect für %s...", managed.Config.Name)
+	releaseConnection(oldStatus)
+
+	// stillOurs: Eintrag unverändert und kein Abbruch
+	stillOurs := func() bool {
+		m.mu.RLock()
+		current, exists := m.connections[connID]
+		m.mu.RUnlock()
+		return exists && current == managed && abort.Err() == nil
+	}
 
 	for i := 0; i < ReconnectMaxRetries; i++ {
-		m.mu.RLock()
-		_, stillExists := m.connections[connID]
-		m.mu.RUnlock()
-
-		if !stillExists {
-			// Verbindung wurde manuell gelöscht
+		if !stillOurs() {
+			// Verbindung wurde manuell getrennt (oder neu aufgebaut)
 			return
 		}
 
 		m.logger.Info("Reconnect-Versuch %d/%d fuer %s",
 			i+1, ReconnectMaxRetries, managed.Config.Name)
 
-		// Abbrechbares Warten: endet entweder nach ReconnectDelay oder beim Shutdown
+		// Abbrechbares Warten: endet nach ReconnectDelay, beim Trennen oder Shutdown
 		select {
 		case <-time.After(ReconnectDelay):
-		case <-m.done:
-			m.logger.Info("Reconnect für %s durch Shutdown abgebrochen", managed.Config.Name)
+		case <-abort.Done():
+			m.logger.Info("Reconnect für %s abgebrochen", managed.Config.Name)
+			return
+		}
+
+		// Während des Wartens getrennt? Dann gar nicht erst wählen
+		if !stillOurs() {
 			return
 		}
 
@@ -1256,36 +1647,63 @@ func (m *SSHManager) reconnect(connID string) {
 
 		if len(autoMethods) > 0 {
 			// Gemischte Liste: welche Methode gewann, ist nicht sicher bestimmbar
-			ctx, status, err = m.dialSSH(managed.Config, autoMethods, ReconnectDialTimeout, ClientAuthUnknown)
+			ctx, status, err = m.dialSSHContext(abort, managed.Config, autoMethods, ReconnectDialTimeout, ClientAuthUnknown)
 		}
 
 		// Falls Auto fehlschlägt und Passwort bekannt: Passwort versuchen.
-		// string()-Konvertierung erstellt eine temporäre Kopie für ssh.Password();
-		// das []byte im ManagedConnection bleibt die einzige persistent gehaltene Version
-		// und kann bei Disconnect überschrieben werden.
-		if (err != nil || len(autoMethods) == 0) && len(managed.password) > 0 {
+		// Passwort unter der Sperre kopieren: Disconnect löscht es unter m.mu
+		// (Build 97, sonst Datenrennen mit clearPassword). Die string-Kopie
+		// ist temporär; das []byte im ManagedConnection bleibt die einzige
+		// dauerhaft gehaltene Version und wird bei Disconnect überschrieben.
+		m.mu.RLock()
+		password := string(managed.password)
+		m.mu.RUnlock()
+		if (err != nil || len(autoMethods) == 0) && password != "" && abort.Err() == nil {
 			m.logger.Info("Auto-Reconnect fehlgeschlagen, versuche Passwort...")
 			var passwordUsed atomic.Bool
-			pwMethods := []ssh.AuthMethod{trackedPasswordAuth(string(managed.password), &passwordUsed)}
-			ctx, status, err = m.dialSSH(managed.Config, pwMethods, ReconnectDialTimeout, ClientAuthUnknown)
+			pwMethods := []ssh.AuthMethod{trackedPasswordAuth(password, &passwordUsed)}
+			ctx, status, err = m.dialSSHContext(abort, managed.Config, pwMethods, ReconnectDialTimeout, ClientAuthUnknown)
 			if err == nil && passwordUsed.Load() {
 				recordClientAuthMethod(status.SSHClient, ClientAuthPassword)
 			}
 		}
 
 		if err != nil {
+			if abort.Err() != nil {
+				m.logger.Info("Reconnect für %s abgebrochen", managed.Config.Name)
+				return
+			}
 			m.logger.Warn("Reconnect %d fehlgeschlagen: %v", i+1, err)
 			continue
 		}
 
-		// Reconnect erfolgreich
+		// Reconnect erfolgreich - aber nur übernehmen, wenn der Eintrag noch
+		// DERSELBE ist und nicht abgebrochen wurde. Sonst gehört die neue
+		// Verbindung niemandem: sofort schließen (vor done), sonst blieben
+		// ihre Tunnel-Ports belegt und ein neu verbundener Eintrag würde
+		// überschrieben.
+		// In DERSELBEN Sperre wie die Übernahme: reconnecting zurücksetzen
+		// (Nachprüfung Build 97, N-a). Sonst sähe ein sofort scheiternder
+		// neuer Keepalive noch reconnecting == true, sein Reconnect kehrte
+		// sofort zurück, und die Verbindung bliebe für immer getrennt.
 		m.mu.Lock()
-		if existingManaged, ok := m.connections[connID]; ok {
-			existingManaged.Status = status
-			existingManaged.reconnecting = false
-			existingManaged.reconnectCount = i + 1
+		current, ok := m.connections[connID]
+		adopted = ok && current == managed && abort.Err() == nil
+		if adopted {
+			current.Status = status
+			current.reconnectCount = i + 1
+			current.reconnecting = false
+			current.reconnectCancel = nil
 		}
 		m.mu.Unlock()
+		if adopted && reconnectAdoptedHook != nil {
+			reconnectAdoptedHook(connID)
+		}
+		if !adopted {
+			m.logger.Info("Reconnect für %s verworfen: Verbindung wurde inzwischen getrennt", managed.Config.Name)
+			DisconnectSSH(status)
+			return
+		}
 
 		m.logger.Info("Reconnect erfolgreich für %s nach %d Versuchen", managed.Config.Name, i+1)
 
@@ -1296,10 +1714,30 @@ func (m *SSHManager) reconnect(connID string) {
 
 	m.logger.Error("Reconnect fehlgeschlagen für %s nach %d Versuchen",
 		managed.Config.Name, ReconnectMaxRetries)
+}
 
-	m.mu.Lock()
-	if existingManaged, ok := m.connections[connID]; ok {
-		existingManaged.reconnecting = false
-	}
-	m.mu.Unlock()
+// reconnectAdoptedHook wird - nur in Tests gesetzt - direkt nach der
+// Übernahme eines Reconnect-Ergebnisses aufgerufen (außerhalb der Sperre,
+// bevor reconnect aufräumt). So lässt sich das Zeitfenster zwischen
+// Übernahme und Aufräumen gezielt prüfen. Im Programm immer nil.
+var reconnectAdoptedHook func(connID string)
+
+// cancelOnShutdown ruft cancel auf, sobald der Manager heruntergefahren
+// wird (m.done) - solange ctx noch läuft.
+//
+// @param ctx - Kontext, dessen Ende die Überwachung beendet
+// @param cancel - Abbruchfunktion
+// @return func() - beendet die Überwachung vorzeitig
+// @date   2026-12-18 15:11
+func (m *SSHManager) cancelOnShutdown(ctx context.Context, cancel context.CancelFunc) func() {
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-m.done:
+			cancel()
+		case <-ctx.Done():
+		case <-stop:
+		}
+	}()
+	return func() { close(stop) }
 }
